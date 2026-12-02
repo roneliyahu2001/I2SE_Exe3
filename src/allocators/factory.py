@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from src.allocators.base import Allocator
+from src.allocators.fcfs_allocator import FCFSAllocator
 from src.allocators.nearest_car import NearestCarAllocator
 from src.allocators.scan_look import ScanLookAllocator
 from src.allocators.smart_dd import SmartDestinationDispatchAllocator
@@ -14,7 +15,7 @@ from src.core.config import SimulationConfig
 class AllocatorFactory:
     """Centralized Factory Pattern for creating local or ESP32-backed allocators."""
 
-    AVAILABLE_LOCAL = ("smart", "scan_look", "nearest")
+    AVAILABLE_LOCAL = ("smart", "scan_look", "nearest", "fcfs")
 
     @classmethod
     def create(
@@ -28,6 +29,7 @@ class AllocatorFactory:
             - "smart" / "smart_dd" / "dd_mct": SmartDestinationDispatchAllocator
             - "scan" / "scan_look" / "look": ScanLookAllocator
             - "nearest" / "nearest_car": NearestCarAllocator
+            - "fcfs": FCFSAllocator
             - "esp32_wifi" / "wifi": ESP32WiFiAllocator
             - "esp32_ble" / "ble": ESP32BLEAllocator
         """
@@ -38,6 +40,8 @@ class AllocatorFactory:
             return ScanLookAllocator()
         if key in ("nearest", "nearest_car", "nearestcar"):
             return NearestCarAllocator()
+        if key in ("fcfs", "fifo"):
+            return FCFSAllocator()
         if key in ("esp32_wifi", "wifi"):
             from src.allocators.esp32_allocator import ESP32WiFiAllocator
 
@@ -54,5 +58,5 @@ class AllocatorFactory:
 
         raise ValueError(
             f"Unknown allocator '{name}'. Expected one of: "
-            "smart, scan_look, nearest, esp32_wifi, esp32_ble"
+            "smart, scan_look, nearest, fcfs, esp32_wifi, esp32_ble"
         )

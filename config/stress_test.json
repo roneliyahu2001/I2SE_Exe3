@@ -1,0 +1,111 @@
+{
+  "scenario_name": "stress_test",
+  "description": "High-density skyscraper stress test: 25 floors (-2..22), 5 heterogeneous elevators (including express high-zone car), intense bursts, and elevated door obstructions.",
+  "building": {
+    "name": "Hyperion Skyscraper",
+    "min_floor": -2,
+    "max_floor": 22,
+    "lobby_floor": 0
+  },
+  "elevators": [
+    {
+      "id": 0,
+      "speed": 2.0,
+      "open_time": 2.0,
+      "close_time": 2.0,
+      "start_time": 1.4,
+      "stop_time": 1.4,
+      "capacity_passengers": 8,
+      "max_weight_kg": 640.0,
+      "initial_floor": 0,
+      "min_floor": -2,
+      "max_floor": 14
+    },
+    {
+      "id": 1,
+      "speed": 2.5,
+      "open_time": 1.8,
+      "close_time": 1.8,
+      "start_time": 1.2,
+      "stop_time": 1.2,
+      "capacity_passengers": 8,
+      "max_weight_kg": 640.0,
+      "initial_floor": 0,
+      "min_floor": -2,
+      "max_floor": 22
+    },
+    {
+      "id": 2,
+      "speed": 3.0,
+      "open_time": 1.8,
+      "close_time": 1.8,
+      "start_time": 1.1,
+      "stop_time": 1.1,
+      "capacity_passengers": 10,
+      "max_weight_kg": 800.0,
+      "initial_floor": 8,
+      "min_floor": -2,
+      "max_floor": 22
+    },
+    {
+      "id": 3,
+      "speed": 3.5,
+      "open_time": 1.6,
+      "close_time": 1.6,
+      "start_time": 1.0,
+      "stop_time": 1.0,
+      "capacity_passengers": 12,
+      "max_weight_kg": 960.0,
+      "initial_floor": 15,
+      "min_floor": -2,
+      "max_floor": 22
+    },
+    {
+      "id": 4,
+      "speed": 4.0,
+      "open_time": 1.5,
+      "close_time": 1.5,
+      "start_time": 0.9,
+      "stop_time": 0.9,
+      "capacity_passengers": 10,
+      "max_weight_kg": 800.0,
+      "initial_floor": 0,
+      "min_floor": 0,
+      "max_floor": 22
+    }
+  ],
+  "generator": {
+    "duration_sec": 600.0,
+    "request_rate_per_min": 38.0,
+    "traffic_pattern": "stress",
+    "rush_hour_windows": [
+      {
+        "start_sec": 90.0,
+        "end_sec": 240.0,
+        "rate_multiplier": 1.6,
+        "pattern": "up_peak"
+      },
+      {
+        "start_sec": 360.0,
+        "end_sec": 510.0,
+        "rate_multiplier": 1.6,
+        "pattern": "down_peak"
+      }
+    ],
+    "random_seed": 999
+  },
+  "sensors": {
+    "avg_passenger_weight_kg": 78.0,
+    "passenger_weight_std_kg": 12.0,
+    "door_obstruction_prob": 0.08,
+    "door_obstruction_delay_sec": 3.0,
+    "vibration_nominal_g": 0.06
+  },
+  "esp32": {
+    "mode": "local",
+    "wifi_host": "127.0.0.1",
+    "wifi_port": 8765,
+    "ble_device_name": "SmartElevator-ESP32",
+    "timeout_ms": 1500
+  }
+}

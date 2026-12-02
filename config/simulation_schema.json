@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://i2se.example.edu/schemas/simulation_schema.json",
+  "title": "Smart Elevator Simulation Configuration",
+  "description": "Schema for building geometry, elevator kinematics, traffic generation, cabin sensors, and ESP32 hardware-in-the-loop settings.",
+  "type": "object",
+  "required": ["building", "elevators", "generator", "sensors", "esp32"],
+  "additionalProperties": false,
+  "properties": {
+    "scenario_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "building": {
+      "type": "object",
+      "required": ["name", "min_floor", "max_floor", "lobby_floor"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "min_floor": { "type": "integer" },
+        "max_floor": { "type": "integer" },
+        "lobby_floor": { "type": "integer" }
+      }
+    },
+    "elevators": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "speed",
+          "open_time",
+          "close_time",
+          "start_time",
+          "stop_time",
+          "capacity_passengers",
+          "max_weight_kg",
+          "initial_floor",
+          "min_floor",
+          "max_floor"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "integer", "minimum": 0 },
+          "speed": { "type": "number", "exclusiveMinimum": 0 },
+          "open_time": { "type": "number", "minimum": 0 },
+          "close_time": { "type": "number", "minimum": 0 },
+          "start_time": { "type": "number", "minimum": 0 },
+          "stop_time": { "type": "number", "minimum": 0 },
+          "capacity_passengers": { "type": "integer", "minimum": 1 },
+          "max_weight_kg": { "type": "number", "exclusiveMinimum": 0 },
+          "initial_floor": { "type": "integer" },
+          "min_floor": { "type": "integer" },
+          "max_floor": { "type": "integer" }
+        }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "required": [
+        "duration_sec",
+        "request_rate_per_min",
+        "traffic_pattern",
+        "rush_hour_windows",
+        "random_seed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "duration_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "request_rate_per_min": { "type": "number", "exclusiveMinimum": 0 },
+        "traffic_pattern": {
+          "type": "string",
+          "enum": ["up_peak", "down_peak", "mixed", "interfloor", "stress"]
+        },
+        "rush_hour_windows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["start_sec", "end_sec", "rate_multiplier"],
+            "additionalProperties": false,
+            "properties": {
+              "start_sec": { "type": "number", "minimum": 0 },
+              "end_sec": { "type": "number", "exclusiveMinimum": 0 },
+              "rate_multiplier": { "type": "number", "exclusiveMinimum": 0 },
+              "pattern": {
+                "type": "string",
+                "enum": ["up_peak", "down_peak", "mixed", "interfloor", "stress"]
+              }
+            }
+          }
+        },
+        "random_seed": { "type": "integer" }
+      }
+    },
+    "sensors": {
+      "type": "object",
+      "required": ["avg_passenger_weight_kg", "door_obstruction_prob"],
+      "additionalProperties": false,
+      "properties": {
+        "avg_passenger_weight_kg": { "type": "number", "exclusiveMinimum": 0 },
+        "passenger_weight_std_kg": { "type": "number", "minimum": 0 },
+        "door_obstruction_prob": { "type": "number", "minimum": 0, "maximum": 1 },
+        "door_obstruction_delay_sec": { "type": "number", "minimum": 0 },
+        "vibration_nominal_g": { "type": "number", "minimum": 0 }
+      }
+    },
+    "esp32": {
+      "type": "object",
+      "required": ["mode", "wifi_host", "wifi_port", "ble_device_name", "timeout_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["local", "wifi", "ble"] },
+        "wifi_host": { "type": "string", "minLength": 1 },
+        "wifi_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "ble_device_name": { "type": "string", "minLength": 1 },
+        "timeout_ms": { "type": "integer", "minimum": 50 }
+      }
+    }
+  }
+}

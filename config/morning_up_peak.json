@@ -1,0 +1,92 @@
+{
+  "scenario_name": "morning_up_peak",
+  "description": "Morning rush hour: heavy arrival rate from ground lobby (floor 0) to upper office floors (1..18) in a 20-floor office building.",
+  "building": {
+    "name": "Meridian Corporate Center",
+    "min_floor": -1,
+    "max_floor": 18,
+    "lobby_floor": 0
+  },
+  "elevators": [
+    {
+      "id": 0,
+      "speed": 2.5,
+      "open_time": 2.0,
+      "close_time": 2.0,
+      "start_time": 1.2,
+      "stop_time": 1.2,
+      "capacity_passengers": 8,
+      "max_weight_kg": 640.0,
+      "initial_floor": 0,
+      "min_floor": -1,
+      "max_floor": 18
+    },
+    {
+      "id": 1,
+      "speed": 2.5,
+      "open_time": 2.0,
+      "close_time": 2.0,
+      "start_time": 1.2,
+      "stop_time": 1.2,
+      "capacity_passengers": 8,
+      "max_weight_kg": 640.0,
+      "initial_floor": 0,
+      "min_floor": -1,
+      "max_floor": 18
+    },
+    {
+      "id": 2,
+      "speed": 3.0,
+      "open_time": 1.8,
+      "close_time": 1.8,
+      "start_time": 1.0,
+      "stop_time": 1.0,
+      "capacity_passengers": 10,
+      "max_weight_kg": 800.0,
+      "initial_floor": 0,
+      "min_floor": -1,
+      "max_floor": 18
+    },
+    {
+      "id": 3,
+      "speed": 3.0,
+      "open_time": 1.8,
+      "close_time": 1.8,
+      "start_time": 1.0,
+      "stop_time": 1.0,
+      "capacity_passengers": 10,
+      "max_weight_kg": 800.0,
+      "initial_floor": 0,
+      "min_floor": -1,
+      "max_floor": 18
+    }
+  ],
+  "generator": {
+    "duration_sec": 600.0,
+    "request_rate_per_min": 22.0,
+    "traffic_pattern": "up_peak",
+    "rush_hour_windows": [
+      {
+        "start_sec": 120.0,
+        "end_sec": 360.0,
+        "rate_multiplier": 1.75,
+        "pattern": "up_peak"
+      }
+    ],
+    "random_seed": 101
+  },
+  "sensors": {
+    "avg_passenger_weight_kg": 76.0,
+    "passenger_weight_std_kg": 11.0,
+    "door_obstruction_prob": 0.05,
+    "door_obstruction_delay_sec": 2.5,
+    "vibration_nominal_g": 0.05
+  },
+  "esp32": {
+    "mode": "local",
+    "wifi_host": "127.0.0.1",
+    "wifi_port": 8765,
+    "ble_device_name": "SmartElevator-ESP32",
+    "timeout_ms": 1500
+  }
+}

@@ -1,0 +1,10 @@
+[project]
+name = "smart-elevator-allocation"
+version = "1.0.0"
+description = "End-to-End Smart Elevator Allocation System (I2SE Ex3)"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-v"

@@ -1,0 +1,92 @@
+{
+  "scenario_name": "default_building",
+  "description": "Balanced 15-floor commercial tower with 4 heterogeneous elevators and moderate mixed traffic.",
+  "building": {
+    "name": "Apex Innovation Tower",
+    "min_floor": -2,
+    "max_floor": 14,
+    "lobby_floor": 0
+  },
+  "elevators": [
+    {
+      "id": 0,
+      "speed": 2.0,
+      "open_time": 2.0,
+      "close_time": 2.0,
+      "start_time": 1.5,
+      "stop_time": 1.5,
+      "capacity_passengers": 8,
+      "max_weight_kg": 640.0,
+      "initial_floor": 0,
+      "min_floor": -2,
+      "max_floor": 14
+    },
+    {
+      "id": 1,
+      "speed": 2.0,
+      "open_time": 2.0,
+      "close_time": 2.0,
+      "start_time": 1.5,
+      "stop_time": 1.5,
+      "capacity_passengers": 8,
+      "max_weight_kg": 640.0,
+      "initial_floor": 0,
+      "min_floor": -2,
+      "max_floor": 14
+    },
+    {
+      "id": 2,
+      "speed": 2.5,
+      "open_time": 1.8,
+      "close_time": 1.8,
+      "start_time": 1.2,
+      "stop_time": 1.2,
+      "capacity_passengers": 10,
+      "max_weight_kg": 800.0,
+      "initial_floor": 5,
+      "min_floor": -2,
+      "max_floor": 14
+    },
+    {
+      "id": 3,
+      "speed": 3.0,
+      "open_time": 1.8,
+      "close_time": 1.8,
+      "start_time": 1.2,
+      "stop_time": 1.2,
+      "capacity_passengers": 10,
+      "max_weight_kg": 800.0,
+      "initial_floor": 10,
+      "min_floor": 0,
+      "max_floor": 14
+    }
+  ],
+  "generator": {
+    "duration_sec": 600.0,
+    "request_rate_per_min": 14.0,
+    "traffic_pattern": "mixed",
+    "rush_hour_windows": [
+      {
+        "start_sec": 180.0,
+        "end_sec": 300.0,
+        "rate_multiplier": 1.6,
+        "pattern": "up_peak"
+      }
+    ],
+    "random_seed": 42
+  },
+  "sensors": {
+    "avg_passenger_weight_kg": 75.0,
+    "passenger_weight_std_kg": 10.0,
+    "door_obstruction_prob": 0.04,
+    "door_obstruction_delay_sec": 2.5,
+    "vibration_nominal_g": 0.05
+  },
+  "esp32": {
+    "mode": "local",
+    "wifi_host": "127.0.0.1",
+    "wifi_port": 8765,
+    "ble_device_name": "SmartElevator-ESP32",
+    "timeout_ms": 1500
+  }
+}

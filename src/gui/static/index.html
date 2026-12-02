@@ -210,6 +210,15 @@
       <label for="allocatorSelect">Allocator</label>
       <select id="allocatorSelect"></select>
     </div>
+
+    <div class="control-group" style="margin-left:auto;">
+      <select id="exportFormatSelect" title="CSV Export Format">
+        <option value="combined">Combined CSV</option>
+        <option value="requests">Allocated Requests CSV</option>
+        <option value="stops">Elevator Stops CSV</option>
+      </select>
+      <button id="exportBtn">Export Simulation CSV</button>
+    </div>
   </div>
 
   <main>
@@ -574,6 +583,10 @@
         scenario: document.getElementById("scenarioSelect").value,
         allocator: e.target.value,
       }));
+    });
+    document.getElementById("exportBtn").addEventListener("click", () => {
+      const fmt = document.getElementById("exportFormatSelect").value;
+      window.location.href = `/api/export?format=${encodeURIComponent(fmt)}`;
     });
     document.getElementById("injectBtn").addEventListener("click", async () => {
       const src = Number(document.getElementById("srcInput").value);

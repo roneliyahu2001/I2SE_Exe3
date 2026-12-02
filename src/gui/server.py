@@ -10,11 +10,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from src.allocators import AllocatorFactory
 from src.core import SimulationConfig
 from src.generator import RequestGenerator
-from src.simulator import Simulator
+from src.simulator import OutputWriter, Simulator
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
@@ -99,9 +100,51 @@ class SimulationController:
             snap["selected_scenario"] = self._config_path.stem
             snap["selected_allocator"] = self._allocator_name
             snap["available_scenarios"] = self.available_scenarios()
-            snap["available_allocators"] = ["smart", "scan_look", "nearest", "esp32_wifi"]
+            snap["available_allocators"] = [
+                "smart",
+                "scan_look",
+                "nearest",
+                "fcfs",
+                "esp32_wifi",
+                "esp32_ble",
+            ]
             snap["last_injection"] = self._last_injection
             return snap
+
+    def export_csv(self, fmt: str = "combined") -> tuple[str, str]:
+        """Generate downloadable CSV content and filename from current simulation state."""
+        import csv
+        import io
+
+        with self._lock:
+            calls = sorted(
+                self._sim.metrics.allocated_calls, key=lambda c: (c.time, c.call_id)
+            )
+            stops = sorted(
+                self._sim.metrics.stop_events, key=lambda s: (s.time, s.elevator_id, s.floor)
+            )
+            scen = self._config_path.stem
+            alg = self._allocator_name
+
+            if fmt == "requests":
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow(["time", "src", "target", "elevator_id"])
+                for c in calls:
+                    if c.elevator_id is not None:
+                        w.writerow([f"{c.time:.3f}", c.src, c.target, c.elevator_id])
+                return f"{scen}_{alg}_allocated_requests.csv", buf.getvalue()
+
+            if fmt == "stops":
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                w.writerow(["time", "floor", "elevator_id"])
+                for s in stops:
+                    w.writerow([f"{s.time:.3f}", s.floor, s.elevator_id])
+                return f"{scen}_{alg}_elevator_stops.csv", buf.getvalue()
+
+            text = OutputWriter.format_combined_csv_text(calls, stops)
+            return f"{scen}_{alg}_combined_simulation_output.csv", text
 
     def control(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -183,7 +226,10 @@ def create_gui_server(
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self) -> None:
-            if self.path in ("/", "/index.html"):
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path in ("/", "/index.html"):
                 html_path = STATIC_DIR / "index.html"
                 body = html_path.read_bytes()
                 self.send_response(HTTPStatus.OK)
@@ -193,11 +239,25 @@ def create_gui_server(
                 self.wfile.write(body)
                 return
 
-            if self.path == "/api/state":
+            if path == "/api/state":
                 self._send_json(controller.get_state())
                 return
 
-            if self.path == "/api/health":
+            if path == "/api/export":
+                qs = parse_qs(parsed.query)
+                fmt = qs.get("format", ["combined"])[0]
+                filename, csv_text = controller.export_csv(fmt=fmt)
+                body = csv_text.encode("utf-8")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if path == "/api/health":
                 self._send_json({"status": "ok"})
                 return
 

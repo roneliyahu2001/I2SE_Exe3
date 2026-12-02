@@ -119,24 +119,33 @@ static String handleJsonCommand(const String& line) {
         }
         resp["status"] = "OK";
     } else if (strcmp(cmd, kCmdAllocate) == 0) {
-        float call_t = doc["time"] | 0.0f;
+        float call_t = doc["time"] | -1.0f;
         int src = doc["src"] | 0;
-        int target = doc["target"] | 1;
+        int target = doc["target"] | 0;
         float weight = doc["weight_kg"] | 75.0f;
 
-        digitalWrite(kStatusLedPin, HIGH);
-        int64_t t_start = esp_timer_get_time();
-        AllocationDecision dec = g_allocator.allocate(call_t, src, target, weight);
-        int64_t compute_us = esp_timer_get_time() - t_start;
-        digitalWrite(kStatusLedPin, LOW);
+        if (src == target || call_t < 0.0f || weight <= 0.0f) {
+            resp["status"] = "ERROR";
+            resp["error"] = "Invalid ALLOCATE parameters (require src != target, time >= 0, weight > 0)";
+            resp["elevator_id"] = -1;
+        } else {
+            digitalWrite(kStatusLedPin, HIGH);
+            int64_t t_start = esp_timer_get_time();
+            AllocationDecision dec = g_allocator.allocate(call_t, src, target, weight);
+            int64_t compute_us = esp_timer_get_time() - t_start;
+            digitalWrite(kStatusLedPin, LOW);
 
-        resp["status"] = (dec.elevator_id >= 0) ? "OK" : "ERROR";
-        resp["elevator_id"] = dec.elevator_id;
-        resp["estimated_wait"] = dec.estimated_wait;
-        resp["compute_us"] = compute_us;
-        JsonArray routeArr = resp["route"].to<JsonArray>();
-        for (int rf : dec.planned_route) {
-            routeArr.add(rf);
+            resp["status"] = (dec.elevator_id >= 0) ? "OK" : "ERROR";
+            if (dec.elevator_id < 0) {
+                resp["error"] = "No eligible elevator can serve request";
+            }
+            resp["elevator_id"] = dec.elevator_id;
+            resp["estimated_wait"] = dec.estimated_wait;
+            resp["compute_us"] = compute_us;
+            JsonArray routeArr = resp["route"].to<JsonArray>();
+            for (int rf : dec.planned_route) {
+                routeArr.add(rf);
+            }
         }
     } else {
         resp["status"] = "ERROR";
@@ -149,6 +158,104 @@ static String handleJsonCommand(const String& line) {
 }
 
 #if COMM_MODE_BLE
+static std::vector<String> splitString(const String& text, char delim) {
+    std::vector<String> out;
+    int start = 0;
+    while (start <= text.length()) {
+        int idx = text.indexOf(delim, start);
+        if (idx < 0) {
+            out.push_back(text.substring(start));
+            break;
+        }
+        out.push_back(text.substring(start, idx));
+        start = idx + 1;
+    }
+    return out;
+}
+
+static String handleCompactBleFrame(const String& frame) {
+    // 1. Building Init Header: I:<min_f>,<max_f>,<lobby>
+    if (frame.startsWith("I:")) {
+        auto parts = splitString(frame.substring(2), ',');
+        if (parts.size() >= 3) {
+            g_allocator.resetBuilding(parts[0].toInt(), parts[1].toInt(), parts[2].toInt());
+            return "OK,I";
+        }
+        return "ERR,BAD_INIT";
+    }
+
+    // 2. Elevator Config Chunk: E:<id>,<spd*10>,<open*10>,<close*10>,<start*10>,<stop*10>,<cap>,<max_w>,<min_f>,<max_f>,<init_f>
+    if (frame.startsWith("E:")) {
+        auto p = splitString(frame.substring(2), ',');
+        if (p.size() >= 11) {
+            ElevatorSnapshot snap;
+            snap.id = p[0].toInt();
+            snap.speed = p[1].toFloat() / 10.0f;
+            snap.open_time = p[2].toFloat() / 10.0f;
+            snap.close_time = p[3].toFloat() / 10.0f;
+            snap.start_time = p[4].toFloat() / 10.0f;
+            snap.stop_time = p[5].toFloat() / 10.0f;
+            snap.capacity_passengers = p[6].toInt();
+            snap.max_weight_kg = p[7].toFloat();
+            snap.min_floor = p[8].toInt();
+            snap.max_floor = p[9].toInt();
+            snap.current_floor = p[10].toFloat();
+            g_allocator.upsertElevator(snap);
+            return "OK,E";
+        }
+        return "ERR,BAD_ELEV";
+    }
+
+    // 3. Compact Live State Sync: S:<id>,<floor*10>,<state_code>,<dir>,<onboard_cnt>,<stops_slash_or_dash>;...
+    if (frame.startsWith("S:")) {
+        auto records = splitString(frame.substring(2), ';');
+        for (const auto& rec : records) {
+            if (rec.length() == 0) continue;
+            auto f = splitString(rec, ',');
+            if (f.size() < 6) continue;
+            int eid = f[0].toInt();
+            float cur_floor = f[1].toFloat() / 10.0f;
+            int state_code = f[2].toInt();
+            int dir = f[3].toInt();
+            int onboard_cnt = f[4].toInt();
+            std::vector<int> stops;
+            if (f[5] != "-" && f[5].length() > 0) {
+                auto sp = splitString(f[5], '/');
+                for (const auto& tok : sp) {
+                    if (tok.length() > 0) stops.push_back(tok.toInt());
+                }
+            }
+            g_allocator.updateCompactState(eid, cur_floor, state_code, dir, onboard_cnt, stops);
+        }
+        return "OK,S";
+    }
+
+    // 4. Compact Allocate Frame: A:<req_id>,<src>,<target>,<time>
+    if (frame.startsWith("A:")) {
+        auto p = splitString(frame.substring(2), ',');
+        if (p.size() >= 4) {
+            int src = p[1].toInt();
+            int target = p[2].toInt();
+            float t = p[3].toFloat();
+            if (src == target || t < 0.0f) {
+                return "ERR,INVALID_CALL";
+            }
+            digitalWrite(kStatusLedPin, HIGH);
+            int64_t t0 = esp_timer_get_time();
+            AllocationDecision dec = g_allocator.allocate(t, src, target, 75.0f);
+            int64_t us = esp_timer_get_time() - t0;
+            digitalWrite(kStatusLedPin, LOW);
+            if (dec.elevator_id < 0) {
+                return "ERR,NO_ELIGIBLE";
+            }
+            return String(dec.elevator_id) + "," + String(dec.estimated_wait, 2) + "," + String((long)us);
+        }
+        return "ERR,BAD_ALLOC";
+    }
+
+    return "ERR,UNKNOWN_FRAME";
+}
+
 class ElevatorBleCallbacks : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* pChar) override {
         std::string val = pChar->getValue();
@@ -157,25 +264,9 @@ class ElevatorBleCallbacks : public NimBLECharacteristicCallbacks {
         String payload(val.c_str());
         payload.trim();
 
-        String reply;
-        if (payload.startsWith("{")) {
-            reply = handleJsonCommand(payload);
-        } else {
-            // Compact CSV BLE frame: "src,target,time"
-            int c1 = payload.indexOf(',');
-            int c2 = payload.indexOf(',', c1 + 1);
-            if (c1 > 0 && c2 > c1) {
-                int src = payload.substring(0, c1).toInt();
-                int target = payload.substring(c1 + 1, c2).toInt();
-                float t = payload.substring(c2 + 1).toFloat();
-                int64_t t0 = esp_timer_get_time();
-                AllocationDecision dec = g_allocator.allocate(t, src, target, 75.0f);
-                int64_t us = esp_timer_get_time() - t0;
-                reply = String(dec.elevator_id) + "," + String(dec.estimated_wait, 2) + "," + String((long)us);
-            } else {
-                reply = "-1,0.0,0";
-            }
-        }
+        String reply = payload.startsWith("{")
+            ? handleJsonCommand(payload)
+            : handleCompactBleFrame(payload);
 
         if (g_notifyChar != nullptr) {
             g_notifyChar->setValue(reply.c_str());
@@ -219,6 +310,7 @@ void setup() {
 
 #if COMM_MODE_BLE
     NimBLEDevice::init(kBleDeviceName);
+    NimBLEDevice::setMTU(kBlePreferredMtu);
     NimBLEServer* pServer = NimBLEDevice::createServer();
     NimBLEService* pService = pServer->createService(kBleServiceUuid);
 

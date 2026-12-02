@@ -52,11 +52,18 @@ public:
     void configureBuilding(int min_floor, int max_floor, int lobby_floor,
                            const std::vector<ElevatorSnapshot>& elevators);
 
+    void resetBuilding(int min_floor, int max_floor, int lobby_floor);
+    void upsertElevator(const ElevatorSnapshot& elev);
+
     void updateDynamicState(int elevator_id, float current_floor, int direction,
                             bool is_moving, float remaining_door_time,
                             const std::vector<int>& route_stops,
                             const std::vector<CallInfo>& onboard,
                             const std::vector<CallInfo>& waiting);
+
+    void updateCompactState(int elevator_id, float current_floor, int state_code,
+                            int direction, int onboard_count,
+                            const std::vector<int>& route_stops);
 
     AllocationDecision allocate(float current_time, int src, int target, float weight_kg = 75.0f);
 

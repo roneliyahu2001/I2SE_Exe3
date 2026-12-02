@@ -108,15 +108,45 @@ class MockESP32State:
 
             if cmd == "ALLOCATE":
                 if self.building is None:
-                    return {"status": "ERROR", "error": "Not initialized (send INIT first)"}
+                    return {"status": "ERROR", "error": "Not initialized (send INIT first)", "elevator_id": -1}
+
+                call_time = float(req.get("time", -1.0))
+                src = int(req.get("src", 0))
+                target = int(req.get("target", 0))
+                weight_kg = float(req.get("weight_kg", 75.0))
+
+                if src == target:
+                    return {
+                        "status": "ERROR",
+                        "error": f"Invalid ALLOCATE: src ({src}) cannot equal target ({target})",
+                        "elevator_id": -1,
+                    }
+                if call_time < 0.0:
+                    return {
+                        "status": "ERROR",
+                        "error": f"Invalid ALLOCATE: negative time ({call_time})",
+                        "elevator_id": -1,
+                    }
+                if weight_kg <= 0.0:
+                    return {
+                        "status": "ERROR",
+                        "error": f"Invalid ALLOCATE: weight_kg ({weight_kg}) must be positive",
+                        "elevator_id": -1,
+                    }
+                if not self.building.eligible_elevators(src, target):
+                    return {
+                        "status": "ERROR",
+                        "error": f"No eligible elevator serves {src} -> {target}",
+                        "elevator_id": -1,
+                    }
 
                 t0 = time.perf_counter()
                 call = CallRequest(
                     call_id=self.allocations_handled + 1,
-                    time=float(req["time"]),
-                    src=int(req["src"]),
-                    target=int(req["target"]),
-                    weight_kg=float(req.get("weight_kg", 75.0)),
+                    time=call_time,
+                    src=src,
+                    target=target,
+                    weight_kg=weight_kg,
                 )
                 eid = self.allocator.allocate(call, self.building, call.time)
                 route = self.allocator.get_planned_route(eid) or []

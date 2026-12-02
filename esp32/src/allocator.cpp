@@ -17,6 +17,49 @@ void SmartElevatorAllocator::configureBuilding(
     elevators_ = elevators;
 }
 
+void SmartElevatorAllocator::resetBuilding(int min_floor, int max_floor, int lobby_floor) {
+    min_floor_ = min_floor;
+    max_floor_ = max_floor;
+    lobby_floor_ = lobby_floor;
+    elevators_.clear();
+}
+
+void SmartElevatorAllocator::upsertElevator(const ElevatorSnapshot& elev) {
+    for (auto& existing : elevators_) {
+        if (existing.id == elev.id) {
+            existing = elev;
+            return;
+        }
+    }
+    elevators_.push_back(elev);
+}
+
+void SmartElevatorAllocator::updateCompactState(
+    int elevator_id,
+    float current_floor,
+    int state_code,
+    int direction,
+    int onboard_count,
+    const std::vector<int>& route_stops) {
+    for (auto& e : elevators_) {
+        if (e.id == elevator_id) {
+            e.current_floor = current_floor;
+            e.direction = direction;
+            e.is_moving = (state_code == 1);
+            e.remaining_door_time = (state_code >= 2) ? e.close_time : 0.0f;
+            e.route_stops = route_stops;
+            e.onboard.clear();
+            e.waiting.clear();
+            int fallback_target = route_stops.empty() ? static_cast<int>(std::round(current_floor)) : route_stops.front();
+            for (int i = 0; i < onboard_count; ++i) {
+                int tgt = (i < static_cast<int>(route_stops.size())) ? route_stops[i] : fallback_target;
+                e.onboard.push_back({static_cast<int>(std::round(current_floor)), tgt, 0.0f, 75.0f});
+            }
+            return;
+        }
+    }
+}
+
 void SmartElevatorAllocator::updateDynamicState(
     int elevator_id,
     float current_floor,
@@ -266,10 +309,16 @@ AllocationDecision SmartElevatorAllocator::allocate(
     AllocationDecision best;
     best.marginal_cost = std::numeric_limits<float>::infinity();
 
+    // Input safety guards: reject degenerate or negative-time calls immediately
+    if (src == target || current_time < 0.0f || weight_kg <= 0.0f) {
+        return best;
+    }
+
     std::vector<const ElevatorSnapshot*> eligible;
     for (const auto& e : elevators_) {
         if (src >= e.min_floor && src <= e.max_floor &&
-            target >= e.min_floor && target <= e.max_floor) {
+            target >= e.min_floor && target <= e.max_floor &&
+            weight_kg <= e.max_weight_kg + 1e-3f) {
             eligible.push_back(&e);
         }
     }

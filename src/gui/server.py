@@ -1,0 +1,251 @@
+"""Zero-dependency multithreaded HTTP server powering the interactive HTML5 Canvas GUI."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from src.allocators import AllocatorFactory
+from src.core import SimulationConfig
+from src.generator import RequestGenerator
+from src.simulator import Simulator
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+CONFIG_DIR = Path(__file__).resolve().parents[2] / "config"
+
+
+class SimulationController:
+    """Thread-safe controller managing a live Simulator instance for the web dashboard."""
+
+    def __init__(
+        self,
+        config_path: Path,
+        allocator_name: str = "smart",
+        dt: float = 0.1,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._dt = dt
+        self._running = False
+        self._speed = 4.0
+        self._stop_event = threading.Event()
+        self._config_path = Path(config_path)
+        self._allocator_name = allocator_name
+        self._last_injection: dict[str, Any] | None = None
+
+        self._config: SimulationConfig
+        self._sim: Simulator
+        self._load_scenario(self._config_path, self._allocator_name)
+
+        self._worker = threading.Thread(target=self._loop, daemon=True, name="sim-gui-loop")
+        self._worker.start()
+
+    @staticmethod
+    def available_scenarios() -> list[str]:
+        """List all valid scenario JSON stems inside `config/`."""
+        if not CONFIG_DIR.exists():
+            return []
+        return sorted(
+            p.stem for p in CONFIG_DIR.glob("*.json") if p.name != "simulation_schema.json"
+        )
+
+    def _load_scenario(self, config_path: Path, allocator_name: str) -> None:
+        with self._lock:
+            if hasattr(self, "_sim") and self._sim is not None:
+                try:
+                    self._sim.allocator.close()
+                except Exception:
+                    pass
+            self._config_path = config_path
+            self._allocator_name = allocator_name
+            self._config = SimulationConfig.from_json(config_path)
+            allocator = AllocatorFactory.create(allocator_name, config=self._config)
+            self._sim = Simulator(config=self._config, allocator=allocator, dt=self._dt)
+            calls = RequestGenerator(self._config).generate()
+            self._sim.load_requests(calls)
+            self._running = False
+            self._last_injection = None
+
+    def _loop(self) -> None:
+        tick_sec = 0.04  # 25 Hz state tick -> smooth 60fps client interpolation
+        sim_accum = 0.0
+        while not self._stop_event.is_set():
+            t0 = time.monotonic()
+            with self._lock:
+                if self._running:
+                    sim_accum += tick_sec * self._speed
+                    steps = int(sim_accum / self._dt)
+                    sim_accum -= steps * self._dt
+                    # Cap steps per tick so UI stays responsive even at 50x
+                    for _ in range(min(steps, 40)):
+                        if not self._sim.has_remaining_work:
+                            self._running = False
+                            break
+                        self._sim.step()
+            elapsed = time.monotonic() - t0
+            sleep_for = max(0.005, tick_sec - elapsed)
+            self._stop_event.wait(sleep_for)
+
+    def get_state(self) -> dict[str, Any]:
+        with self._lock:
+            snap = self._sim.get_state_snapshot()
+            snap["running"] = self._running
+            snap["speed"] = self._speed
+            snap["selected_scenario"] = self._config_path.stem
+            snap["selected_allocator"] = self._allocator_name
+            snap["available_scenarios"] = self.available_scenarios()
+            snap["available_allocators"] = ["smart", "scan_look", "nearest", "esp32_wifi"]
+            snap["last_injection"] = self._last_injection
+            return snap
+
+    def control(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            action = payload.get("action")
+            if action == "play":
+                self._running = True
+            elif action == "pause":
+                self._running = False
+            elif action == "toggle":
+                self._running = not self._running
+            elif action == "step":
+                self._running = False
+                self._sim.step()
+            elif action == "reset":
+                self._load_scenario(self._config_path, self._allocator_name)
+
+            if "speed" in payload:
+                self._speed = max(0.5, min(50.0, float(payload["speed"])))
+            return self.get_state()
+
+    def configure(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            scenario = payload.get("scenario", self._config_path.stem)
+            allocator = payload.get("allocator", self._allocator_name)
+            candidate_path = CONFIG_DIR / f"{scenario}.json"
+            if not candidate_path.exists():
+                raise ValueError(f"Scenario not found: {scenario}")
+            self._load_scenario(candidate_path, allocator)
+            return self.get_state()
+
+    def inject(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            src = int(payload["src"])
+            target = int(payload["target"])
+            call = self._sim.inject_call(src=src, target=target)
+            self._last_injection = {
+                "call_id": call.call_id,
+                "src": call.src,
+                "target": call.target,
+                "elevator_id": call.elevator_id,
+                "time": call.time,
+            }
+            return self.get_state()
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            try:
+                self._sim.allocator.close()
+            except Exception:
+                pass
+
+
+def create_gui_server(
+    config_path: Path,
+    allocator_name: str = "smart",
+    host: str = "127.0.0.1",
+    port: int = 8080,
+) -> tuple[ThreadingHTTPServer, SimulationController]:
+    """Instantiate the HTTP server and SimulationController without blocking."""
+    controller = SimulationController(config_path=config_path, allocator_name=allocator_name)
+
+    class DashboardHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return None
+
+        def _send_json(self, data: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            if self.path in ("/", "/index.html"):
+                html_path = STATIC_DIR / "index.html"
+                body = html_path.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/api/state":
+                self._send_json(controller.get_state())
+                return
+
+            if self.path == "/api/health":
+                self._send_json({"status": "ok"})
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+
+        def do_POST(self) -> None:
+            try:
+                payload = self._read_json()
+                if self.path == "/api/control":
+                    self._send_json(controller.control(payload))
+                    return
+                if self.path == "/api/configure":
+                    self._send_json(controller.configure(payload))
+                    return
+                if self.path == "/api/inject":
+                    self._send_json(controller.inject(payload))
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+
+    server = ThreadingHTTPServer((host, port), DashboardHandler)
+    return server, controller
+
+
+def launch_gui_server(
+    config_path: Path,
+    allocator_name: str = "smart",
+    host: str = "127.0.0.1",
+    port: int = 8080,
+    open_browser: bool = True,
+) -> None:
+    """Start the interactive GUI web server and block until Ctrl+C."""
+    server, controller = create_gui_server(
+        config_path=config_path,
+        allocator_name=allocator_name,
+        host=host,
+        port=port,
+    )
+    url = f"http://{host}:{port}"
+    print(f"[gui] Smart Elevator Live Dashboard running at {url}")
+    print("[gui] Press Ctrl+C to stop.")
+    if open_browser:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[gui] Shutting down...")
+    finally:
+        controller.shutdown()
+        server.server_close()

@@ -1,0 +1,607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Smart Elevator Allocation System — Live Control Center (I2SE Ex3)</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131b31;
+      --panel-alt: #182340;
+      --border: #263459;
+      --text: #e6edf7;
+      --muted: #8ea0c4;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      background: linear-gradient(90deg, #0f172a, #172554);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-dot {
+      width: 12px; height: 12px; border-radius: 50%;
+      background: var(--green); box-shadow: 0 0 10px var(--green);
+    }
+    .brand h1 { font-size: 1.05rem; font-weight: 700; letter-spacing: 0.2px; }
+    .brand span { font-size: 0.78rem; color: var(--muted); }
+    .badges { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+      background: var(--panel-alt); border: 1px solid var(--border); color: var(--accent);
+    }
+    .badge.mode-up_peak { color: #fb923c; border-color: #fb923c55; }
+    .badge.mode-down_peak { color: #c084fc; border-color: #c084fc55; }
+    .badge.mode-mixed { color: #38bdf8; border-color: #38bdf855; }
+
+    .controls-bar {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 22px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    button, select, input {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.84rem;
+      outline: none;
+    }
+    button { cursor: pointer; font-weight: 600; transition: 0.15s ease; }
+    button:hover { border-color: var(--accent); background: #1e2d52; }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    button.primary:hover { background: #0369a1; }
+    button.danger { background: #7f1d1d; border-color: #ef4444; }
+    .control-group { display: flex; align-items: center; gap: 6px; }
+    .control-group label { font-size: 0.78rem; color: var(--muted); }
+    input[type="range"] { padding: 0; width: 110px; accent-color: var(--accent); }
+    input[type="number"] { width: 64px; text-align: center; }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(480px, 1.35fr) minmax(340px, 0.95fr);
+      gap: 16px;
+      padding: 16px 22px;
+    }
+    @media (max-width: 1020px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-title {
+      font-size: 0.85rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    #buildingCanvas {
+      width: 100%;
+      height: 640px;
+      border-radius: 10px;
+      background: #080d1a;
+      border: 1px solid #1d2948;
+      display: block;
+    }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    .kpi {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .kpi .label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
+    .kpi .value { font-size: 1.35rem; font-weight: 700; margin-top: 3px; color: var(--text); }
+    .kpi .sub { font-size: 0.73rem; color: var(--muted); margin-top: 2px; }
+
+    .inject-box {
+      background: var(--panel-alt);
+      border: 1px solid #2b3e6e;
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .inject-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    #injectStatus { font-size: 0.78rem; color: var(--green); min-height: 18px; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.78rem;
+    }
+    th, td {
+      padding: 7px 6px;
+      border-bottom: 1px solid #1e2c4f;
+      text-align: left;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.72rem; text-transform: uppercase; }
+    .pill {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+    .pill-ok { background: #14532d; color: #86efac; }
+    .pill-warn { background: #78350f; color: #fde68a; }
+    .pill-err { background: #7f1d1d; color: #fecaca; }
+    #sparkline {
+      width: 100%;
+      height: 70px;
+      background: #0a1122;
+      border: 1px solid #1e2b4b;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot" id="liveDot"></div>
+      <div>
+        <h1>Smart Elevator Allocation System — Live Control Center</h1>
+        <span id="buildingTitle">Loading building configuration...</span>
+      </div>
+    </div>
+    <div class="badges">
+      <span class="badge" id="clockBadge">t = 0.0 s</span>
+      <span class="badge" id="allocBadge">Allocator: --</span>
+      <span class="badge mode-mixed" id="modeBadge">Traffic: MIXED</span>
+    </div>
+  </header>
+
+  <div class="controls-bar">
+    <button id="playPauseBtn" class="primary">Play</button>
+    <button id="stepBtn">Step +0.1s</button>
+    <button id="resetBtn">Reset</button>
+
+    <div class="control-group">
+      <label for="speedSlider">Speed: <strong id="speedLabel">4x</strong></label>
+      <input type="range" id="speedSlider" min="1" max="50" step="1" value="4" />
+    </div>
+
+    <div class="control-group">
+      <label for="scenarioSelect">Scenario</label>
+      <select id="scenarioSelect"></select>
+    </div>
+
+    <div class="control-group">
+      <label for="allocatorSelect">Allocator</label>
+      <select id="allocatorSelect"></select>
+    </div>
+  </div>
+
+  <main>
+    <section class="card">
+      <div class="card-title">
+        <span>Building Cross-Section &amp; Live Shaft Kinematics</span>
+        <span id="remainingLabel" style="color: var(--accent);">Pending: 0</span>
+      </div>
+      <canvas id="buildingCanvas" width="840" height="640"></canvas>
+    </section>
+
+    <section style="display:flex; flex-direction:column; gap:14px;">
+      <div class="card">
+        <div class="card-title">
+          <span>Live Performance KPIs</span>
+          <span style="font-size:0.72rem; color:var(--muted);">Real-Time Telemetry</span>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="label">Avg Waiting Time</div>
+            <div class="value" id="kpiWait">0.00 s</div>
+            <div class="sub" id="kpiWaitP95">p95: 0.00 s | max: 0.00 s</div>
+          </div>
+          <div class="kpi">
+            <div class="label">Avg Total Journey</div>
+            <div class="value" id="kpiJourney">0.00 s</div>
+            <div class="sub" id="kpiRide">Avg Ride: 0.00 s</div>
+          </div>
+          <div class="kpi">
+            <div class="label">Completed Calls</div>
+            <div class="value" id="kpiCompleted">0 / 0</div>
+            <div class="sub" id="kpiObstructions">Door Obstructions: 0</div>
+          </div>
+          <div class="kpi">
+            <div class="label">Total Elevator Stops</div>
+            <div class="value" id="kpiStops">0</div>
+            <div class="sub" id="kpiFloors">Floors Traveled: 0.0</div>
+          </div>
+        </div>
+        <canvas id="sparkline" width="420" height="70"></canvas>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Manual Online Call Injection</span></div>
+        <div class="inject-box">
+          <div class="inject-row">
+            <label for="srcInput">From Floor</label>
+            <input type="number" id="srcInput" value="0" />
+            <label for="targetInput">To Floor</label>
+            <input type="number" id="targetInput" value="10" />
+            <button id="injectBtn" class="primary">Dispatch Call</button>
+          </div>
+          <div id="injectStatus"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Cabin Sensor Telemetry (Load Cell / IR / Accelerometer)</span></div>
+        <table>
+          <thead>
+            <tr>
+              <th>Car</th>
+              <th>Floor</th>
+              <th>State</th>
+              <th>Load</th>
+              <th>Speed</th>
+              <th>Vib (g)</th>
+              <th>Queue</th>
+            </tr>
+          </thead>
+          <tbody id="telemetryBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const CAR_COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#fb7185"];
+    let latestState = null;
+    let waitHistory = [];
+    let selectorsInitialized = false;
+
+    const canvas = document.getElementById("buildingCanvas");
+    const ctx = canvas.getContext("2d");
+    const sparkCanvas = document.getElementById("sparkline");
+    const sctx = sparkCanvas.getContext("2d");
+
+    async function apiGet(url) {
+      const res = await fetch(url);
+      return res.json();
+    }
+
+    async function apiPost(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      return res.json();
+    }
+
+    function syncSelectors(state) {
+      if (selectorsInitialized) return;
+      const scenSel = document.getElementById("scenarioSelect");
+      const allocSel = document.getElementById("allocatorSelect");
+      scenSel.innerHTML = state.available_scenarios
+        .map(s => `<option value="${s}" ${s === state.selected_scenario ? "selected" : ""}>${s}</option>`)
+        .join("");
+      allocSel.innerHTML = state.available_allocators
+        .map(a => `<option value="${a}" ${a === state.selected_allocator ? "selected" : ""}>${a}</option>`)
+        .join("");
+      selectorsInitialized = true;
+    }
+
+    function updateUI(state) {
+      latestState = state;
+      syncSelectors(state);
+
+      const b = state.building;
+      document.getElementById("buildingTitle").textContent =
+        `${b.name}  •  Floors [${b.min_floor} .. ${b.max_floor}]  •  ${b.elevators.length} Smart Elevators`;
+      document.getElementById("clockBadge").textContent = `t = ${state.time.toFixed(1)} s`;
+      document.getElementById("allocBadge").textContent = `Allocator: ${state.allocator_name}`;
+      const modeBadge = document.getElementById("modeBadge");
+      modeBadge.textContent = `Traffic: ${state.traffic_mode.toUpperCase()}`;
+      modeBadge.className = `badge mode-${state.traffic_mode}`;
+
+      document.getElementById("playPauseBtn").textContent = state.running ? "Pause" : "Play";
+      document.getElementById("liveDot").style.background = state.running ? "#22c55e" : "#f59e0b";
+      document.getElementById("remainingLabel").textContent = `Unrevealed Queue: ${state.pending_unrevealed}`;
+
+      const m = state.metrics;
+      document.getElementById("kpiWait").textContent = `${m.avg_wait_time.toFixed(2)} s`;
+      document.getElementById("kpiWaitP95").textContent = `p95: ${m.p95_wait_time.toFixed(2)} s | max: ${m.max_wait_time.toFixed(2)} s`;
+      document.getElementById("kpiJourney").textContent = `${m.avg_journey_time.toFixed(2)} s`;
+      document.getElementById("kpiRide").textContent = `Avg Ride: ${m.avg_ride_time.toFixed(2)} s`;
+      document.getElementById("kpiCompleted").textContent = `${m.completed_requests} / ${m.total_requests}`;
+      document.getElementById("kpiObstructions").textContent = `Door Obstructions: ${m.door_obstructions}`;
+      document.getElementById("kpiStops").textContent = `${m.total_stops}`;
+      document.getElementById("kpiFloors").textContent = `Floors Traveled: ${m.total_floors_traveled.toFixed(1)}`;
+
+      if (m.completed_requests > 0) {
+        if (waitHistory.length === 0 || waitHistory[waitHistory.length - 1].t !== state.time) {
+          waitHistory.push({ t: state.time, w: m.avg_wait_time });
+          if (waitHistory.length > 120) waitHistory.shift();
+        }
+      }
+
+      const tbody = document.getElementById("telemetryBody");
+      tbody.innerHTML = b.elevators.map((e, idx) => {
+        const s = e.sensors;
+        const pct = Math.round(s.load_ratio * 100);
+        const pillCls = s.door_obstructed ? "pill-err" : (pct >= 80 ? "pill-warn" : "pill-ok");
+        const stateTxt = s.door_obstructed ? "IR OBSTRUCTED" : e.state;
+        const q = e.route_stops.slice(0, 5).join("→") + (e.route_stops.length > 5 ? "…" : "");
+        return `<tr>
+          <td><strong style="color:${CAR_COLORS[idx % CAR_COLORS.length]}">E${e.id}</strong></td>
+          <td>${e.current_floor.toFixed(1)}</td>
+          <td><span class="pill ${pillCls}">${stateTxt}</span></td>
+          <td>${e.onboard_count}/${e.capacity_passengers} (${s.weight_kg.toFixed(0)}kg)</td>
+          <td>${s.speed_fps.toFixed(1)}</td>
+          <td>${s.vibration_g.toFixed(2)}</td>
+          <td style="color:#94a3b8">${q || "—"}</td>
+        </tr>`;
+      }).join("");
+    }
+
+    function drawBuilding() {
+      if (!latestState) {
+        requestAnimationFrame(drawBuilding);
+        return;
+      }
+      const b = latestState.building;
+      const W = canvas.width;
+      const H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+
+      const minF = b.min_floor;
+      const maxF = b.max_floor;
+      const numFloors = maxF - minF + 1;
+      const padTop = 34;
+      const padBottom = 24;
+      const floorH = (H - padTop - padBottom) / numFloors;
+
+      const labelX = 56;
+      const shaftsStartX = 72;
+      const lobbyPanelW = 240;
+      const shaftsAreaW = W - shaftsStartX - lobbyPanelW - 16;
+      const elevs = b.elevators;
+      const shaftW = Math.min(108, shaftsAreaW / Math.max(1, elevs.length));
+
+      const floorToY = (f) => H - padBottom - (f - minF + 1) * floorH;
+
+      // Draw horizontal floor lines and labels
+      for (let f = minF; f <= maxF; f++) {
+        const y = floorToY(f);
+        const isLobby = f === b.lobby_floor;
+        ctx.fillStyle = isLobby ? "rgba(56, 189, 248, 0.08)" : (f % 2 === 0 ? "rgba(255,255,255,0.015)" : "transparent");
+        ctx.fillRect(0, y, W, floorH);
+
+        ctx.strokeStyle = isLobby ? "#38bdf855" : "#1c2844";
+        ctx.lineWidth = isLobby ? 1.5 : 1;
+        ctx.beginPath();
+        ctx.moveTo(0, y + floorH);
+        ctx.lineTo(W, y + floorH);
+        ctx.stroke();
+
+        ctx.fillStyle = isLobby ? "#38bdf8" : "#7c91b8";
+        ctx.font = isLobby ? "bold 12px monospace" : "11px monospace";
+        ctx.textAlign = "right";
+        const flLabel = f === b.lobby_floor ? `L (${f})` : (f < 0 ? `B${Math.abs(f)}` : `F${f}`);
+        ctx.fillText(flLabel, labelX, y + floorH * 0.65);
+
+        // Draw waiting passengers in floor lobby area
+        const waiting = latestState.floor_waiting[String(f)] || [];
+        if (waiting.length > 0) {
+          let px = W - lobbyPanelW;
+          const cy = y + floorH * 0.5;
+          waiting.slice(0, 7).forEach((w) => {
+            const col = CAR_COLORS[(w.elevator_id || 0) % CAR_COLORS.length];
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.roundRect(px, cy - Math.min(10, floorH * 0.38), 30, Math.min(20, floorH * 0.76), 5);
+            ctx.fill();
+            ctx.fillStyle = "#08101f";
+            ctx.font = "bold 9px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText(`→${w.target}`, px + 15, cy + 3);
+            px += 33;
+          });
+          if (waiting.length > 7) {
+            ctx.fillStyle = "#e2e8f0";
+            ctx.font = "bold 10px monospace";
+            ctx.textAlign = "left";
+            ctx.fillText(`+${waiting.length - 7}`, px, cy + 3);
+          }
+        }
+      }
+
+      // Draw elevator shafts & cabins
+      elevs.forEach((e, idx) => {
+        const sx = shaftsStartX + idx * shaftW + 8;
+        const cw = shaftW - 18;
+        const color = CAR_COLORS[idx % CAR_COLORS.length];
+
+        // Shaft column background
+        const topY = floorToY(e.max_floor);
+        const botY = floorToY(e.min_floor) + floorH;
+        ctx.fillStyle = "#0e1629";
+        ctx.strokeStyle = "#1e2e50";
+        ctx.lineWidth = 1;
+        ctx.fillRect(sx, topY, cw, botY - topY);
+        ctx.strokeRect(sx, topY, cw, botY - topY);
+
+        // Shaft header label
+        ctx.fillStyle = color;
+        ctx.font = "bold 12px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`E${e.id} (${e.speed}f/s)`, sx + cw / 2, 20);
+
+        // Highlight scheduled stops along shaft
+        e.route_stops.forEach((sf) => {
+          const sy = floorToY(sf) + floorH / 2;
+          ctx.fillStyle = color + "44";
+          ctx.beginPath();
+          ctx.arc(sx + cw / 2, sy, 4, 0, Math.PI * 2);
+          ctx.fill();
+        });
+
+        // Draw cabin body at continuous current_floor
+        const carY = floorToY(e.current_floor) + 2;
+        const carH = Math.max(16, floorH - 4);
+        const s = e.sensors;
+
+        ctx.fillStyle = s.door_obstructed ? "#7f1d1d" : "#18294a";
+        ctx.strokeStyle = s.door_obstructed ? "#ef4444" : color;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.roundRect(sx + 3, carY, cw - 6, carH, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        // Bi-parting animated door leaves
+        const doorOpen = s.door_open_fraction || 0;
+        if (doorOpen > 0.02) {
+          const gap = (cw - 12) * doorOpen;
+          ctx.fillStyle = "#050914";
+          ctx.fillRect(sx + cw / 2 - gap / 2, carY + 2, gap, carH - 4);
+        }
+
+        // Load-cell bottom progress bar inside cabin
+        const barW = (cw - 12) * Math.min(1, s.load_ratio);
+        ctx.fillStyle = s.load_ratio > 0.85 ? "#ef4444" : (s.load_ratio > 0.5 ? "#f59e0b" : "#22c55e");
+        ctx.fillRect(sx + 6, carY + carH - 4, barW, 3);
+
+        // Cabin text: direction arrow + onboard count
+        const arrow = e.direction > 0 ? "▲" : (e.direction < 0 ? "▼" : "•");
+        ctx.fillStyle = "#f8fafc";
+        ctx.font = "bold 11px monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(`${arrow} ${e.onboard_count}/${e.capacity_passengers}`, sx + cw / 2, carY + carH * 0.6);
+      });
+
+      // Column header for Waiting Lobby Queue
+      ctx.fillStyle = "#8ea0c4";
+      ctx.font = "bold 11px sans-serif";
+      ctx.textAlign = "left";
+      ctx.fillText("WAITING PASSENGERS (→ DEST)", W - lobbyPanelW, 20);
+
+      drawSparkline();
+      requestAnimationFrame(drawBuilding);
+    }
+
+    function drawSparkline() {
+      const W = sparkCanvas.width;
+      const H = sparkCanvas.height;
+      sctx.clearRect(0, 0, W, H);
+      if (waitHistory.length < 2) return;
+
+      const maxW = Math.max(10, ...waitHistory.map(p => p.w));
+      sctx.strokeStyle = "#38bdf8";
+      sctx.lineWidth = 2;
+      sctx.beginPath();
+      waitHistory.forEach((pt, idx) => {
+        const x = (idx / (waitHistory.length - 1)) * (W - 12) + 6;
+        const y = H - 8 - (pt.w / maxW) * (H - 20);
+        if (idx === 0) sctx.moveTo(x, y);
+        else sctx.lineTo(x, y);
+      });
+      sctx.stroke();
+
+      sctx.fillStyle = "#8ea0c4";
+      sctx.font = "10px monospace";
+      sctx.fillText(`Avg Wait Trend (max ${maxW.toFixed(1)}s)`, 8, 12);
+    }
+
+    // Control event listeners
+    document.getElementById("playPauseBtn").addEventListener("click", async () => {
+      updateUI(await apiPost("/api/control", { action: "toggle" }));
+    });
+    document.getElementById("stepBtn").addEventListener("click", async () => {
+      updateUI(await apiPost("/api/control", { action: "step" }));
+    });
+    document.getElementById("resetBtn").addEventListener("click", async () => {
+      waitHistory = [];
+      updateUI(await apiPost("/api/control", { action: "reset" }));
+    });
+    document.getElementById("speedSlider").addEventListener("input", async (e) => {
+      document.getElementById("speedLabel").textContent = `${e.target.value}x`;
+      updateUI(await apiPost("/api/control", { speed: Number(e.target.value) }));
+    });
+    document.getElementById("scenarioSelect").addEventListener("change", async (e) => {
+      waitHistory = [];
+      updateUI(await apiPost("/api/configure", {
+        scenario: e.target.value,
+        allocator: document.getElementById("allocatorSelect").value,
+      }));
+    });
+    document.getElementById("allocatorSelect").addEventListener("change", async (e) => {
+      waitHistory = [];
+      updateUI(await apiPost("/api/configure", {
+        scenario: document.getElementById("scenarioSelect").value,
+        allocator: e.target.value,
+      }));
+    });
+    document.getElementById("injectBtn").addEventListener("click", async () => {
+      const src = Number(document.getElementById("srcInput").value);
+      const target = Number(document.getElementById("targetInput").value);
+      const resp = await apiPost("/api/inject", { src, target });
+      const statusEl = document.getElementById("injectStatus");
+      if (resp.error) {
+        statusEl.style.color = "#ef4444";
+        statusEl.textContent = `Error: ${resp.error}`;
+      } else {
+        updateUI(resp);
+        const inj = resp.last_injection;
+        statusEl.style.color = "#22c55e";
+        statusEl.textContent = `Dispatched Call #${inj.call_id} (${inj.src} → ${inj.target}) to Elevator E${inj.elevator_id} at t=${inj.time}s`;
+      }
+    });
+
+    async function poll() {
+      try {
+        updateUI(await apiGet("/api/state"));
+      } catch (err) {
+        console.error(err);
+      }
+      setTimeout(poll, 100);
+    }
+
+    poll();
+    requestAnimationFrame(drawBuilding);
+  </script>
+</body>
+</html>

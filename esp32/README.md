@@ -67,11 +67,19 @@ pio device monitor -b 115200
    {"status":"OK","elevator_id":2,"estimated_wait":6.4,"compute_us":145,"route":[0,8]}
    ```
 
-### BLE GATT Mode (`SmartElevator-ESP32`)
+### BLE GATT Mode (`SmartElevator-ESP32` — Persistent Session & MTU-Safe Protocol)
 
 - **Service UUID**: `4fafc201-1fb5-459e-8fcc-c5c9c331914b`
-- **Write Characteristic**: `beb5483e-36e1-4688-b7f5-ea07361b26a8` — accepts compact CSV `src,target,time` or JSON frames.
-- **Notify / Read Characteristic**: `cba1d466-344c-4be3-ab3f-189f80dd7518` — notifies `elevator_id,estimated_wait,compute_us`.
+- **Write Characteristic**: `beb5483e-36e1-4688-b7f5-ea07361b26a8`
+- **Notify / Read Characteristic**: `cba1d466-344c-4be3-ab3f-189f80dd7518`
+- **MTU Negotiation**: Firmware calls `NimBLEDevice::setMTU(512)` on boot; the PC client (`ESP32BLEAllocator`) keeps a single **persistent `BleakClient` session** across the simulation and strictly limits every write frame to **< 120 bytes**:
+  1. **Chunked Initialization** (sent once at startup):
+     - `I:<min_floor>,<max_floor>,<lobby_floor>` $\rightarrow$ replies `OK,I`
+     - `E:<id>,<spd*10>,<open*10>,<close*10>,<start*10>,<stop*10>,<cap>,<max_w>,<min_f>,<max_f>,<init_f>` (one frame per elevator) $\rightarrow$ replies `OK,E`
+  2. **Compact Live State Sync** (sent before every allocation, auto-chunked if > 115 bytes):
+     - `S:<id>,<floor*10>,<state_code>,<dir>,<onboard_cnt>,<stops_slash_or_dash>;...` $\rightarrow$ replies `OK,S`
+  3. **Allocation Request**:
+     - `A:<req_id>,<src>,<target>,<time>` $\rightarrow$ replies `<elevator_id>,<estimated_wait>,<compute_us>` (or `ERR,<reason>` if `src == target` or `time < 0`)
 
 ---
 

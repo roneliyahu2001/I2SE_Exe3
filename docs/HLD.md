@@ -5,8 +5,8 @@
 The **Smart Elevator Allocation System** is designed around a decoupled, modular, layered architecture that separates **physical building simulation**, **traffic generation**, **pluggable allocation intelligence**, **real-time visualization**, and **embedded hardware-in-the-loop (HIL) execution**.
 
 Because the allocation engine sits behind a strict `Allocator` Strategy interface, the exact same simulator, test suite, and real-time GUI can seamlessly switch between:
-- Local Python algorithms (`NearestCarAllocator`, `ScanLookAllocator`, `SmartDestinationDispatchAllocator`)
-- Remote **ESP32 Hardware-in-the-Loop** allocators communicating over **WiFi (TCP/JSON)** or **Bluetooth Low Energy (BLE GATT)**
+- Local Python algorithms (`FCFSAllocator`, `NearestCarAllocator`, `ScanLookAllocator`, `SmartDestinationDispatchAllocator`)
+- Remote **ESP32 Hardware-in-the-Loop** allocators communicating over **WiFi (TCP/JSON)** or **Bluetooth Low Energy (BLE GATT with persistent session & live state sync)**
 - A local **ESP32 Mock Server** implementing the identical wire protocol for deterministic CI testing without physical hardware.
 
 ---
@@ -40,12 +40,14 @@ flowchart TB
         Smart["SmartDestinationDispatchAllocator\n(DD-MCT + Grouping + Aging)"]
         Scan["ScanLookAllocator\n(Direction-Aware LOOK)"]
         Near["NearestCarAllocator\n(Distance/Load Baseline)"]
+        Fcfs["FCFSAllocator\n(FIFO Dedicated Trips)"]
         WifiProxy["ESP32WiFiAllocator\n(TCP JSON Proxy)"]
-        BleProxy["ESP32BLEAllocator\n(BLE GATT Proxy)"]
+        BleProxy["ESP32BLEAllocator\n(Persistent BLE GATT Proxy)"]
 
         Iface --> Smart
         Iface --> Scan
         Iface --> Near
+        Iface --> Fcfs
         Iface --> WifiProxy
         Iface --> BleProxy
     end
@@ -58,9 +60,10 @@ flowchart TB
     end
 
     subgraph Outputs["5. Visualization, Exporters & Analytics"]
-        GUI["Real-Time Interactive Web GUI\nHTML5 Canvas + REST/SSE API"]
+        GUI["Real-Time Interactive Web GUI\nHTML5 Canvas + REST API + CSV Export"]
         AllocCSV["output/allocated_requests.csv\ntime,src,target,elevator_id"]
         StopsCSV["output/elevator_stops.csv\ntime,floor,elevator_id"]
+        CombCSV["output/combined_simulation_output.csv\nREQUEST + STOP Chronological Stream"]
         TraceCSV["output/simulation_trace.csv\nDetailed Telemetry Log"]
         Bench["Benchmark & Chart Suite\nmatplotlib PNGs + RESULTS.md"]
     end
@@ -68,11 +71,12 @@ flowchart TB
     Sim <-->|"Online Call & State"| Iface
     WifiProxy <-->|"TCP JSON Protocol"| ESP
     WifiProxy <-.->|"HIL Test Mode"| MockESP
-    BleProxy <-->|"BLE GATT Write/Notify"| ESP
+    BleProxy <-->|"Compact BLE GATT (<120B)"| ESP
 
     Sim -->|"Observer Events"| GUI
     Sim --> AllocCSV
     Sim --> StopsCSV
+    Sim --> CombCSV
     Sim --> TraceCSV
     Sim --> Bench
 ```
@@ -92,33 +96,32 @@ flowchart TB
 
 ### 3.3 Building, Elevator Physics & Sensor Engine (`src/core/`, `src/simulator/`)
 - Advances simulation time cleanly in fine time steps (`dt = 0.1s` default for real-time visualization and smooth sensor telemetry, or fast-forward batch mode).
-- Implements an explicit **Elevator Finite State Machine (FSM)**: `IDLE` $\leftrightarrow$ `ACCELERATING` $\rightarrow$ `MOVING` $\rightarrow$ `DECELERATING` $\rightarrow$ `DOOR_OPENING` $\rightarrow$ `DOOR_OPEN` $\rightarrow$ `DOOR_CLOSING` (with infrared door-obstruction re-opening).
+- Implements an explicit 5-state **Elevator Finite State Machine (FSM)** matching `ElevatorState`: `IDLE` $\leftrightarrow$ `MOVING` (internally integrating start/acceleration, constant-speed cruise, and stop/deceleration phases) $\rightarrow$ `DOOR_OPENING` $\rightarrow$ `DOOR_OPEN` (boarding/alighting dwell) $\rightarrow$ `DOOR_CLOSING` (with infrared door-obstruction hold delay).
+- Prevents phantom door stops when a cabin is at maximum passenger count or load-cell weight capacity and nobody is alighting.
 - Continuously updates per-elevator `SensorReadings` (shaft encoder position, tachometer velocity, load-cell weight, door obstruction state, accelerometer vibration).
-- Strictly enforces the **online constraint**: requests are held in an unrevealed queue until `sim_time >= call.time`.
+- Strictly enforces the **online constraint** and performs **Fail-Fast validation** on all incoming request streams before simulation starts.
 
 ### 3.4 Pluggable Allocation Engine (`src/allocators/`)
-- Implements the **Strategy Pattern** via the `Allocator` abstract base class and a **Factory Pattern** (`AllocatorFactory`) for instantiating algorithms from CLI/GUI/JSON config.
-- Core algorithm (`SmartDestinationDispatchAllocator`) performs exact marginal total-journey-time insertion (`DD-MCT`) with destination clustering, anti-starvation aging, load feasibility checks, and adaptive traffic-mode idle parking.
+- Implements the **Strategy Pattern** via the `Allocator` abstract base class and a **Factory Pattern** (`AllocatorFactory`) for instantiating algorithms (`smart`, `scan_look`, `nearest`, `fcfs`, `esp32_wifi`, `esp32_ble`) from CLI/GUI/JSON config.
+- Core algorithm (`SmartDestinationDispatchAllocator`) performs exact marginal total-journey-time insertion (`DD-MCT`) with destination clustering, anti-starvation aging, load feasibility checks, `DOOR_OPENING`/`DOOR_OPEN`-aware cost modeling, and thrashing-free adaptive idle parking.
 
 ### 3.5 Hardware-in-the-Loop (HIL) & ESP32 Embedded Subsystem (`esp32/`, `src/allocators/esp32_allocator.py`, `src/esp32_mock/`)
 - Uses the **Adapter / Proxy Pattern** so the simulator treats a remote ESP32 identically to a local algorithm.
-- Wire protocol supports 3 lightweight JSON commands over newline-delimited TCP (or compact CSV frames over BLE GATT):
-  1. `INIT` — push building floor bounds and static elevator kinematics once at startup.
-  2. `STATE` — sync dynamic elevator positions, directions, onboard loads, and active stop queues before allocation.
-  3. `ALLOCATE` — send `(time, src, target)` and receive `{elevator_id, estimated_wait, compute_us}`.
-- Includes automatic timeout handling and graceful local fallback if hardware disconnects.
+- **WiFi TCP JSON Protocol**: supports `INIT`, `STATE`, `ALLOCATE`, and `PING` newline-delimited JSON commands.
+- **BLE GATT Compact Protocol**: maintains a persistent `BleakClient` session with MTU 512 negotiation and `<120`-byte chunked frames (`I:` building header, `E:` per-elevator config, `S:` live fleet state sync, `A:` allocate request).
+- Includes input validation guards (`src != target`, `time >= 0`), automatic reconnect, timeout handling, and graceful local fallback if hardware disconnects.
 
 ### 3.6 Real-Time Interactive GUI (`src/gui/`)
-- Zero-build, dependency-free **Python HTTP + JSON state-streaming backend** serving a crisp dark-mode **HTML5 Canvas** building dashboard.
-- Renders elevator shafts, continuous cabin positions, animated sliding doors, live load-cell meters, direction indicators, destination badges, lobby waiting queues, and real-time KPI charts.
-- Supports interactive Play/Pause, 1x–50x speed control, Reset, live algorithm switching, scenario switching, and manual real-time call injection (`src -> target`).
+- Zero-build, dependency-free **Python HTTP + JSON state backend** serving a crisp dark-mode **HTML5 Canvas** building dashboard.
+- Renders elevator shafts, continuous cabin positions, animated sliding doors, live load-cell meters, direction indicators, destination badges, lobby waiting queues, and real-time KPI sparklines.
+- Supports interactive Play/Pause, 1x–50x speed control, Reset, live algorithm switching (including `fcfs` and `esp32_ble`), scenario switching, manual real-time call injection (`src -> target`), and one-click **Export Simulation CSV**.
 
 ### 3.7 Output Exporter & Benchmark Analytics (`src/simulator/output_writer.py`, `scripts/run_benchmarks.py`)
-- Strictly emits the two mandatory CSV deliverables:
-  - `output/allocated_requests.csv`: `time,src,target,elevator_id`
-  - `output/elevator_stops.csv`: `time,floor,elevator_id`
-- Optionally emits `output/simulation_trace.csv` for forensic sensor and KPI auditing.
-- Benchmarks all allocators across all 4 scenario configs and renders publication-grade `matplotlib` charts.
+- Emits dual-format compliant CSV deliverables:
+  - Dedicated separate CSVs: `output/allocated_requests.csv` (`time,src,target,elevator_id`) and `output/elevator_stops.csv` (`time,floor,elevator_id`)
+  - Chronologically interleaved unified CSV: `output/combined_simulation_output.csv` (and alias `output/simulation_output.csv`) with `REQUEST,time,src,target,elevator_id` and `STOP,time,floor,elevator_id` lines
+  - Companion forensic trace: `output/simulation_trace.csv`
+- Benchmarks all 4 allocators (`FCFS`, `NearestCar`, `ScanLook`, `SmartDD-MCT`) across all 4 scenario configs and renders publication-grade `matplotlib` charts.
 
 ---
 

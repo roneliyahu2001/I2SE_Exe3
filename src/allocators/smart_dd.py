@@ -105,67 +105,49 @@ class SmartDestinationDispatchAllocator(Allocator):
         waiting: list[CallRequest],
         current_time: float,
     ) -> float:
-        """Simulate exact kinematics & capacity flow along `route` and return total objective cost."""
+        """Simulate exact kinematics & capacity flow along `route` and return total objective cost.
+
+        Explicitly accounts for an active DOOR_OPENING or DOOR_OPEN stop at `elev.current_floor`
+        (which has already been popped from `elev.route_stops`) so passengers boarding/alighting
+        in the active door cycle are never misclassified as unserved.
+        """
         cfg = elev.config
-        t = current_time + elev.remaining_door_time()
         pos = elev.current_floor
         already_moving = elev.state == ElevatorState.MOVING
 
-        # Track active onboard and waiting lists by lightweight tuples for speed
-        active_onboard: list[tuple[int, float]] = [(p.target, p.weight_kg) for p in onboard]
         pending_waiting: list[tuple[int, int, float, float]] = [
             (c.src, c.target, c.time, c.weight_kg) for c in waiting
         ]
-        # Track passenger timing costs
+        onboard_with_meta: list[tuple[int, float, float, bool]] = [
+            (p.target, p.weight_kg, p.time, True) for p in onboard
+        ]
+
         total_cost = 0.0
         overload_events = 0
         stops_executed = 0
 
-        # Track pickup time for waiting passengers once they board
-        onboard_with_meta: list[tuple[int, float, float, bool]] = [
-            # (target, weight_kg, call_time, is_already_onboard)
-            (p.target, p.weight_kg, p.time, True)
-            for p in onboard
-        ]
-
-        for idx, floor in enumerate(route):
-            dist = abs(floor - pos)
-            if dist > 1e-6:
-                moving_same_dir = False
-                if idx == 0 and already_moving:
-                    if elev.direction == Direction.UP and floor > pos:
-                        moving_same_dir = True
-                    elif elev.direction == Direction.DOWN and floor < pos:
-                        moving_same_dir = True
-                start_cost = 0.0 if moving_same_dir else cfg.start_time
-                t += start_cost + (dist / cfg.speed) + cfg.stop_time
-                pos = float(floor)
-                already_moving = False
-
-            # Door opening
-            t += cfg.open_time
-            stops_executed += 1
-
-            # 1. Alight passengers whose target == floor
+        def _process_floor_service(service_floor: int, service_time: float) -> None:
+            nonlocal onboard_with_meta, pending_waiting, total_cost, overload_events
+            # 1. Alight passengers whose target == service_floor
             remaining_onboard: list[tuple[int, float, float, bool]] = []
             for target_f, weight, call_t, was_onboard in onboard_with_meta:
-                if target_f == floor:
-                    journey = max(0.0, t - call_t)
+                if target_f == service_floor:
+                    journey = max(0.0, service_time - call_t)
                     total_cost += self.journey_weight * journey
                 else:
                     remaining_onboard.append((target_f, weight, call_t, was_onboard))
             onboard_with_meta = remaining_onboard
 
-            # 2. Board waiting passengers whose src == floor respecting capacity & weight
+            # 2. Board waiting passengers whose src == service_floor respecting capacity & weight
             cur_weight = sum(item[1] for item in onboard_with_meta)
             still_waiting: list[tuple[int, int, float, float]] = []
             for src_f, target_f, call_t, weight in pending_waiting:
-                if src_f == floor:
+                if src_f == service_floor:
                     if (
                         len(onboard_with_meta) + 1 <= cfg.capacity_passengers
                         and cur_weight + weight <= cfg.max_weight_kg + 1e-6
                     ):
-                        wait = max(0.0, t - call_t)
+                        wait = max(0.0, service_time - call_t)
                         total_cost += self.wait_weight * wait
                         if wait > self.aging_threshold_sec:
                             excess = wait - self.aging_threshold_sec
@@ -179,9 +161,50 @@ class SmartDestinationDispatchAllocator(Allocator):
                     still_waiting.append((src_f, target_f, call_t, weight))
             pending_waiting = still_waiting
 
-            # Door closing before moving to next stop
-            if idx < len(route) - 1:
-                t += cfg.close_time
+        effective_route = list(route)
+
+        # Account for active DOOR_OPENING / DOOR_OPEN cycle at current_floor before route[0]
+        if elev.state == ElevatorState.DOOR_OPENING:
+            cur_f = int(round(elev.current_floor))
+            service_t = current_time + max(0.0, elev._door_timer)
+            _process_floor_service(cur_f, service_t)
+            stops_executed += 1
+            pos = float(cur_f)
+            t = service_t + elev.door_open_dwell_time + cfg.close_time
+            if effective_route and effective_route[0] == cur_f:
+                effective_route = effective_route[1:]
+        elif elev.state == ElevatorState.DOOR_OPEN:
+            cur_f = int(round(elev.current_floor))
+            _process_floor_service(cur_f, current_time)
+            pos = float(cur_f)
+            t = current_time + max(0.0, elev._door_timer) + cfg.close_time
+            if effective_route and effective_route[0] == cur_f:
+                effective_route = effective_route[1:]
+        else:
+            t = current_time + elev.remaining_door_time()
+
+        for idx, floor in enumerate(effective_route):
+            dist = abs(floor - pos)
+            if dist > 1e-6:
+                moving_same_dir = False
+                if idx == 0 and already_moving:
+                    if elev.direction == Direction.UP and floor > pos:
+                        moving_same_dir = True
+                    elif elev.direction == Direction.DOWN and floor < pos:
+                        moving_same_dir = True
+                start_cost = 0.0 if moving_same_dir else cfg.start_time
+                t += start_cost + (dist / cfg.speed) + cfg.stop_time
+                pos = float(floor)
+                already_moving = False
+
+            # Door opening -> passenger exchange -> dwell
+            t += cfg.open_time
+            stops_executed += 1
+            _process_floor_service(floor, t)
+
+            # Dwell + Door closing before moving to next stop
+            if idx < len(effective_route) - 1:
+                t += elev.door_open_dwell_time + cfg.close_time
 
         # Penalize any unserved passenger (e.g. from capacity overflow or invalid insertion)
         unserved = len(onboard_with_meta) + len(pending_waiting)
@@ -201,6 +224,24 @@ class SmartDestinationDispatchAllocator(Allocator):
         n = len(base)
         candidates: list[list[int]] = []
         seen: set[tuple[int, ...]] = set()
+
+        # If doors are currently opening/open at call.src, passenger can board right now
+        # without re-inserting call.src into route_stops; test direct target-only insertions too.
+        if (
+            elev.state in (ElevatorState.DOOR_OPENING, ElevatorState.DOOR_OPEN)
+            and int(round(elev.current_floor)) == call.src
+        ):
+            for j in range(0, min(n, 10) + 1):
+                if j < n and base[j] == call.target:
+                    cand = list(base)
+                elif j > 0 and base[j - 1] == call.target:
+                    cand = list(base)
+                else:
+                    cand = base[:j] + [call.target] + base[j:]
+                key = tuple(cand)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(cand)
 
         # Respect mid-flight commitment: do not prepend a stop behind the moving cabin
         min_insert_idx = 0
@@ -379,7 +420,15 @@ class SmartDestinationDispatchAllocator(Allocator):
         return best_id
 
     def on_step(self, building: Building, current_time: float) -> None:
-        """Apply adaptive traffic-aware idle parking without causing unnecessary thrashing."""
+        """Apply thrashing-free, traffic-aware idle parking anchored to fixed fleet zones.
+
+        Key guarantees:
+          1. Target dispersion floors are computed from the fixed total fleet size
+             `len(building.elevators)`, never from the fluctuating count of idle cars.
+          2. Under `mixed` traffic, the idle car closest to the lobby is designated as the
+             lobby anchor and excluded from upper-floor dispersion (preventing ping-pong).
+          3. No idle elevator is dispatched if it is already within 1.0 floor of its target.
+        """
         if not self.enable_idle_parking:
             return
         if current_time - self._last_park_check < 3.0:
@@ -387,51 +436,65 @@ class SmartDestinationDispatchAllocator(Allocator):
         self._last_park_check = current_time
 
         mode = self.detect_traffic_mode(building, current_time)
-        idle_elevators = [
+        all_idle = [
             e
             for e in building.elevators
             if e.state == ElevatorState.IDLE
             and not e.route_stops
             and not e.onboard
             and not e.assigned_waiting
-            and (current_time - e.idle_since) >= self.idle_park_delay_sec
         ]
-        if not idle_elevators:
+        ready_idle = [
+            e for e in all_idle if (current_time - e.idle_since) >= self.idle_park_delay_sec
+        ]
+        if not ready_idle:
             return
 
         lobby = building.lobby_floor
         max_f = building.max_floor
         span = max(1, max_f - lobby)
+        total_fleet = len(building.elevators)
+        fleet_index = {e.id: idx for idx, e in enumerate(building.elevators)}
 
         if mode == "up_peak":
-            # Send idle elevators promptly back to lobby to eliminate morning wait times
-            for elev in idle_elevators:
-                if elev.config.min_floor <= lobby <= elev.config.max_floor:
-                    if abs(elev.current_floor - lobby) >= 1.0:
-                        elev.set_parking_target(lobby)
-        elif mode == "down_peak":
-            # Distribute idle elevators across upper office floors to catch evening departures
-            n = len(building.elevators)
-            for idx, elev in enumerate(idle_elevators):
-                frac = (idx + 1) / (len(idle_elevators) + 1)
-                target_f = int(round(lobby + max(2.0, span * (0.35 + 0.6 * frac))))
-                target_f = max(elev.config.min_floor, min(elev.config.max_floor, target_f))
-                if abs(elev.current_floor - target_f) >= 2.0 and n >= 1:
+            # Keep/return idle elevators to lobby floor (never dispatch if already within 1 floor)
+            for elev in ready_idle:
+                target_f = max(elev.config.min_floor, min(elev.config.max_floor, lobby))
+                if abs(elev.current_floor - target_f) > 1.0:
                     elev.set_parking_target(target_f)
+
+        elif mode == "down_peak":
+            # Assign deterministic upper-zone parking floors keyed by fixed fleet index
+            for elev in ready_idle:
+                f_idx = fleet_index[elev.id]
+                frac = (f_idx + 1) / (total_fleet + 1)
+                target_f = int(round(lobby + max(2.0, span * (0.35 + 0.60 * frac))))
+                target_f = max(elev.config.min_floor, min(elev.config.max_floor, target_f))
+                if abs(elev.current_floor - target_f) > 1.0:
+                    elev.set_parking_target(target_f)
+
         else:
-            # Mixed traffic: keep one idle car near lobby, spread others across mid/upper floors
-            lobby_covered = any(
-                abs(e.current_floor - lobby) <= 1.0
-                for e in building.elevators
-                if e.state == ElevatorState.IDLE
+            # Mixed traffic: designate the idle car closest to lobby to anchor there,
+            # and exclude it from the remaining dispersed pool.
+            lobby_candidates = [
+                e for e in all_idle if e.config.min_floor <= lobby <= e.config.max_floor
+            ]
+            lobby_anchor: Optional[Elevator] = (
+                min(lobby_candidates, key=lambda e: (abs(e.current_floor - lobby), e.id))
+                if lobby_candidates
+                else None
             )
-            for idx, elev in enumerate(idle_elevators):
-                if not lobby_covered and elev.config.min_floor <= lobby <= elev.config.max_floor:
-                    elev.set_parking_target(lobby)
-                    lobby_covered = True
-                else:
-                    frac = (idx + 1) / (len(idle_elevators) + 1)
-                    target_f = int(round(lobby + span * frac))
-                    target_f = max(elev.config.min_floor, min(elev.config.max_floor, target_f))
-                    if abs(elev.current_floor - target_f) >= 3.0:
-                        elev.set_parking_target(target_f)
+
+            if lobby_anchor is not None and lobby_anchor in ready_idle:
+                if abs(lobby_anchor.current_floor - lobby) > 1.0:
+                    lobby_anchor.set_parking_target(lobby)
+
+            # Disperse remaining ready idle cars using fixed fleet-size zones (excluding anchor)
+            remaining_idle = [e for e in ready_idle if e is not lobby_anchor]
+            for elev in remaining_idle:
+                f_idx = fleet_index[elev.id]
+                frac = (f_idx + 1) / (total_fleet + 1)
+                target_f = int(round(lobby + span * frac))
+                target_f = max(elev.config.min_floor, min(elev.config.max_floor, target_f))
+                if abs(elev.current_floor - target_f) > 1.0:
+                    elev.set_parking_target(target_f)

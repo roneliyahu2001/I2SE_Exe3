@@ -193,10 +193,15 @@ class RequestGenerator:
         path: str | Path,
         sensor_cfg: SensorConfig | None = None,
         seed: int = 42,
+        config: SimulationConfig | None = None,
     ) -> list[CallRequest]:
-        """Load a `time,src,target` CSV file into sorted CallRequest objects."""
+        """Load and Fail-Fast validate a `time,src,target` CSV file into sorted CallRequest objects.
+
+        If `config` is supplied, validates floor bounds, elevator shaft eligibility,
+        and load-cell weight feasibility immediately upon load.
+        """
         in_path = Path(path)
-        s_cfg = sensor_cfg or SensorConfig()
+        s_cfg = sensor_cfg or (config.sensors if config is not None else SensorConfig())
         rng = random.Random(seed)
         calls: list[CallRequest] = []
 
@@ -209,13 +214,51 @@ class RequestGenerator:
                 )
 
             for idx, row in enumerate(reader, start=1):
-                t = float(row["time"])
-                src = int(row["src"])
-                target = int(row["target"])
+                try:
+                    t = float(row["time"])
+                    src = int(row["src"])
+                    target = int(row["target"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Malformed row #{idx} in {in_path}: {row}"
+                    ) from exc
+
+                if t < 0.0:
+                    raise ValueError(f"Row #{idx} in {in_path}: negative call time {t}")
+                if src == target:
+                    raise ValueError(
+                        f"Row #{idx} in {in_path}: src ({src}) cannot equal target ({target})"
+                    )
+
                 w = round(
                     max(40.0, min(135.0, rng.gauss(s_cfg.avg_passenger_weight_kg, s_cfg.passenger_weight_std_kg))),
                     1,
                 )
+
+                if config is not None:
+                    b = config.building
+                    if not (b.min_floor <= src <= b.max_floor and b.min_floor <= target <= b.max_floor):
+                        raise ValueError(
+                            f"Row #{idx} in {in_path}: floors ({src} -> {target}) out of "
+                            f"building bounds [{b.min_floor}, {b.max_floor}]"
+                        )
+                    eligible = [
+                        e
+                        for e in config.elevators
+                        if e.min_floor <= src <= e.max_floor
+                        and e.min_floor <= target <= e.max_floor
+                    ]
+                    if not eligible:
+                        raise ValueError(
+                            f"Row #{idx} in {in_path}: no elevator serves {src} -> {target}"
+                        )
+                    max_allowed_weight = max(e.max_weight_kg for e in eligible)
+                    if w > max_allowed_weight:
+                        raise ValueError(
+                            f"Row #{idx} in {in_path}: passenger weight {w} kg exceeds "
+                            f"max eligible elevator capacity {max_allowed_weight} kg"
+                        )
+
                 calls.append(
                     CallRequest(
                         call_id=idx,

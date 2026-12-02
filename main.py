@@ -33,6 +33,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
             args.requests,
             sensor_cfg=config.sensors,
             seed=config.generator.random_seed,
+            config=config,
         )
     else:
         calls = RequestGenerator(config).generate()
@@ -48,7 +49,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     result = sim.run()
 
     out_dir = Path(args.output_dir)
-    exported = result.export_csvs(out_dir)
+    exported = result.export_csvs(out_dir, include_combined=not args.no_combined)
 
     m = result.metrics
     print(f"\n=== Simulation Summary: {m.scenario_name} [{m.allocator_name}] ===")
@@ -116,11 +117,16 @@ def build_parser() -> argparse.ArgumentParser:
         "-a",
         "--allocator",
         default="smart",
-        choices=["smart", "scan_look", "nearest", "esp32_wifi", "esp32_ble", "auto"],
+        choices=["smart", "scan_look", "nearest", "fcfs", "esp32_wifi", "esp32_ble", "auto"],
         help="Allocation strategy",
     )
     p_sim.add_argument("-o", "--output-dir", default="output", help="Directory for output CSVs")
     p_sim.add_argument("--dt", type=float, default=0.1, help="Time step in seconds (default 0.1)")
+    p_sim.add_argument(
+        "--no-combined",
+        action="store_true",
+        help="Skip writing combined_simulation_output.csv (write separate CSVs only)",
+    )
     p_sim.add_argument("--json-out", default=None, help="Optional JSON KPI summary output path")
     p_sim.set_defaults(func=cmd_simulate)
 

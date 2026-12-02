@@ -26,11 +26,15 @@ class SimulationResult:
     stop_events: list[StopEvent]
     trace_rows: list[dict]
 
-    def export_csvs(self, output_dir: str | Path) -> dict[str, Path]:
-        """Export mandatory CSVs and companion telemetry trace into `output_dir`."""
+    def export_csvs(
+        self,
+        output_dir: str | Path,
+        include_combined: bool = True,
+    ) -> dict[str, Path]:
+        """Export mandatory CSVs (separate + optional combined) and telemetry trace."""
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
-        return {
+        paths: dict[str, Path] = {
             "allocated_requests": OutputWriter.write_allocated_requests(
                 self.allocated_calls, out / "allocated_requests.csv"
             ),
@@ -41,6 +45,18 @@ class SimulationResult:
                 self.trace_rows, out / "simulation_trace.csv"
             ),
         }
+        if include_combined:
+            combined_path = out / "combined_simulation_output.csv"
+            alias_path = out / "simulation_output.csv"
+            OutputWriter.write_combined_output(
+                self.allocated_calls,
+                self.stop_events,
+                combined_path,
+                alias_path=alias_path,
+            )
+            paths["combined_simulation_output"] = combined_path
+            paths["simulation_output"] = alias_path
+        return paths
 
 
 class Simulator:
@@ -79,9 +95,39 @@ class Simulator:
         self._initialized: bool = False
         self._wall_alloc_ms: float = 0.0
 
+    def _validate_call(self, call: CallRequest) -> None:
+        """Fail-Fast validation ensuring every request is physically feasible in this building."""
+        if call.time < 0.0:
+            raise ValueError(f"Call #{call.call_id}: time ({call.time}) must be non-negative")
+        if call.src == call.target:
+            raise ValueError(
+                f"Call #{call.call_id}: src ({call.src}) must differ from target ({call.target})"
+            )
+        if not self.building.is_valid_floor(call.src) or not self.building.is_valid_floor(call.target):
+            raise ValueError(
+                f"Call #{call.call_id}: floors ({call.src} -> {call.target}) out of building "
+                f"bounds [{self.building.min_floor}, {self.building.max_floor}]"
+            )
+        eligible = self.building.eligible_elevators(call.src, call.target)
+        if not eligible:
+            raise ValueError(
+                f"Call #{call.call_id}: no elevator in '{self.building.config.name}' can serve "
+                f"route {call.src} -> {call.target}"
+            )
+        max_weight_cap = max(e.config.max_weight_kg for e in eligible)
+        if call.weight_kg > max_weight_cap:
+            raise ValueError(
+                f"Call #{call.call_id}: passenger weight {call.weight_kg} kg exceeds max "
+                f"eligible elevator weight limit ({max_weight_cap} kg)"
+            )
+
     def load_requests(self, calls: list[CallRequest]) -> None:
-        """Load chronologically sorted requests (deep-copied to keep caller data immutable)."""
+        """Load and Fail-Fast validate chronologically sorted requests."""
         cloned = [copy.deepcopy(c) for c in calls]
+        for idx, c in enumerate(cloned, start=1):
+            c.call_id = idx
+            self._validate_call(c)
+
         cloned.sort(key=lambda c: (c.time, c.call_id))
         for idx, c in enumerate(cloned, start=1):
             c.call_id = idx
@@ -143,6 +189,7 @@ class Simulator:
             target=target,
             weight_kg=w,
         )
+        self._validate_call(call)
         self._next_call_id += 1
         self._assign_single_call(call)
         return call

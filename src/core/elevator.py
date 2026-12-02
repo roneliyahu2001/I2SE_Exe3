@@ -17,8 +17,9 @@ class Elevator:
         IDLE -> DOOR_OPENING (when assigned a call at the cabin's current floor)
     """
 
-    def __init__(self, config: ElevatorConfig) -> None:
+    def __init__(self, config: ElevatorConfig, door_open_dwell_time: float = 0.2) -> None:
         self.config: ElevatorConfig = config
+        self.door_open_dwell_time: float = max(0.0, door_open_dwell_time)
         self.current_floor: float = float(config.initial_floor)
         self.state: ElevatorState = ElevatorState.IDLE
         self.direction: Direction = Direction.IDLE
@@ -105,7 +106,7 @@ class Elevator:
     def remaining_door_time(self) -> float:
         """Return estimated remaining seconds before cabin can depart its current door cycle."""
         if self.state == ElevatorState.DOOR_OPENING:
-            return max(0.0, self._door_timer) + self.config.close_time
+            return max(0.0, self._door_timer) + self.door_open_dwell_time + self.config.close_time
         if self.state == ElevatorState.DOOR_OPEN:
             return max(0.0, self._door_timer) + self.config.close_time
         if self.state == ElevatorState.DOOR_CLOSING:
@@ -161,13 +162,20 @@ class Elevator:
         return sanitized
 
     def _build_coherent_route(self) -> list[int]:
-        """Build a direction-coherent SCAN/LOOK route serving all onboard & waiting calls."""
-        required_targets = {p.target for p in self.onboard}
-        waiting_srcs = {c.src for c in self.assigned_waiting}
-        waiting_targets = {c.target for c in self.assigned_waiting}
+        """Build a direction-coherent SCAN/LOOK route serving all onboard & waiting calls.
 
-        # Prioritize onboard dropoffs and waiting pickups first
+        When the cabin cannot currently board a waiting passenger due to passenger-count or
+        weight limits, onboard dropoffs are scheduled strictly before deferred pickups so
+        the elevator never makes phantom stops at full capacity.
+        """
+        required_targets = {p.target for p in self.onboard}
+        boardable_waiting = [c for c in self.assigned_waiting if self.can_board(c)]
+        deferred_waiting = [c for c in self.assigned_waiting if not self.can_board(c)]
+
+        waiting_srcs = {c.src for c in boardable_waiting}
         immediate_stops = required_targets | waiting_srcs
+        if not immediate_stops and deferred_waiting:
+            immediate_stops = {c.src for c in deferred_waiting}
         if not immediate_stops:
             return []
 
@@ -180,7 +188,7 @@ class Elevator:
             nearest = min(immediate_stops, key=lambda f: abs(f - cur))
             primary_dir = Direction.UP if nearest >= cur else Direction.DOWN
 
-        # Sweep in primary direction, then reverse sweep, then any deferred dropoffs
+        # Sweep in primary direction, then reverse sweep
         if primary_dir == Direction.UP:
             up_stops = sorted(f for f in immediate_stops if f >= cur - 1e-6)
             down_stops = sorted((f for f in immediate_stops if f < cur - 1e-6), reverse=True)
@@ -190,13 +198,12 @@ class Elevator:
             up_stops = sorted(f for f in immediate_stops if f > cur + 1e-6)
             route = down_stops + up_stops
 
-        # Ensure every waiting passenger's target appears strictly AFTER its pickup floor
-        for c in self.assigned_waiting:
+        # Ensure every boardable waiting passenger's target appears strictly AFTER pickup
+        for c in boardable_waiting:
             if c.src not in route:
                 route.append(c.src)
             src_idx = route.index(c.src)
             if c.target not in route[src_idx + 1 :]:
-                # Insert target at a directionally sensible position after src_idx
                 inserted = False
                 for idx in range(src_idx + 1, len(route)):
                     prev_f = route[idx - 1]
@@ -207,6 +214,13 @@ class Elevator:
                         break
                 if not inserted:
                     route.append(c.target)
+
+        # Schedule deferred waiting pickups strictly AFTER onboard dropoffs free capacity
+        for c in deferred_waiting:
+            if not route or route[-1] != c.src:
+                route.append(c.src)
+            if route[-1] != c.target:
+                route.append(c.target)
 
         return self._sanitize_route(route)
 
@@ -220,21 +234,42 @@ class Elevator:
             if p.target not in self.route_stops:
                 self.route_stops.append(p.target)
 
+        # Find first onboard dropoff index (if any) for deferring currently-unboardable calls
+        first_dropoff_idx = -1
+        if self.onboard:
+            onboard_targets = {p.target for p in self.onboard}
+            for idx, f in enumerate(self.route_stops):
+                if f in onboard_targets:
+                    first_dropoff_idx = idx
+                    break
+
         # Make sure all waiting calls have src scheduled and target after src
         for c in self.assigned_waiting:
-            if c.src not in self.route_stops:
-                self.route_stops.append(c.src)
-            src_idx = self.route_stops.index(c.src)
+            if not self.can_board(c) and first_dropoff_idx >= 0:
+                # Must visit src AFTER at least one onboard dropoff frees space
+                after_drop = self.route_stops[first_dropoff_idx + 1 :]
+                if c.src not in after_drop:
+                    self.route_stops.append(c.src)
+                src_idx = first_dropoff_idx + 1 + self.route_stops[first_dropoff_idx + 1 :].index(c.src)
+            else:
+                if c.src not in self.route_stops:
+                    self.route_stops.append(c.src)
+                src_idx = self.route_stops.index(c.src)
+
             if c.target not in self.route_stops[src_idx + 1 :]:
                 self.route_stops.append(c.target)
 
         self.route_stops = self._sanitize_route(self.route_stops)
 
     def _has_service_at_floor(self, floor: int) -> bool:
-        """Return True if any onboard passenger alights or any waiting passenger boards at floor."""
+        """Return True ONLY if someone alights here OR a waiting passenger can actually board.
+
+        Prevents phantom door openings when a full/max-weight elevator passes a pickup floor
+        with nobody disembarking to free capacity.
+        """
         if any(p.target == floor for p in self.onboard):
             return True
-        if any(c.src == floor for c in self.assigned_waiting):
+        if any(c.src == floor and self.can_board(c) for c in self.assigned_waiting):
             return True
         return False
 
@@ -268,7 +303,7 @@ class Elevator:
             self.route_stops = self._build_coherent_route()
 
         if self.state == ElevatorState.IDLE:
-            if self.route_stops:
+            while self.route_stops:
                 next_floor = self.route_stops[0]
                 if abs(self.current_floor - next_floor) < 1e-6:
                     self.current_floor = float(next_floor)
@@ -278,12 +313,15 @@ class Elevator:
                         self._door_timer = self.config.open_time
                         self._active_target = next_floor
                         self._current_stop_obstructed = False
+                        break
                     else:
+                        # Skip non-service stop (e.g., full cabin or completed parking)
                         self._parking_target = None
-                        self.direction = Direction.IDLE
+                        continue
                 else:
                     self._start_moving_to(next_floor)
-            else:
+                    break
+            if self.state == ElevatorState.IDLE and not self.route_stops:
                 self.direction = Direction.IDLE
 
         elif self.state == ElevatorState.MOVING:
@@ -293,11 +331,16 @@ class Elevator:
                 candidate = self.route_stops[0]
                 if self._active_target is None:
                     self._active_target = candidate
+                    self._stop_remaining = self.config.stop_time
                 elif candidate != self._active_target:
                     if self.direction == Direction.UP and candidate > self.current_floor + 0.05:
                         self._active_target = candidate
+                        if self._stop_remaining < self.config.stop_time:
+                            self._stop_remaining = self.config.stop_time
                     elif self.direction == Direction.DOWN and candidate < self.current_floor - 0.05:
                         self._active_target = candidate
+                        if self._stop_remaining < self.config.stop_time:
+                            self._stop_remaining = self.config.stop_time
 
             target = self._active_target
             if target is None:
@@ -352,12 +395,21 @@ class Elevator:
                             self._current_stop_obstructed = False
                             instant_speed = 0.0
                         else:
-                            # Parking move completed silently without opening doors
+                            # Parking move or full-cabin skip: do NOT open doors
                             self._parking_target = None
                             self._active_target = None
-                            self.state = ElevatorState.IDLE
-                            self.direction = Direction.IDLE
-                            self.idle_since = now
+                            if self.onboard or self.assigned_waiting:
+                                self.route_stops = self._build_coherent_route()
+                                if self.route_stops and abs(self.route_stops[0] - self.current_floor) > 1e-6:
+                                    self._start_moving_to(self.route_stops[0])
+                                else:
+                                    self.state = ElevatorState.IDLE
+                                    self.direction = Direction.IDLE
+                                    self.idle_since = now
+                            else:
+                                self.state = ElevatorState.IDLE
+                                self.direction = Direction.IDLE
+                                self.idle_since = now
                             instant_speed = 0.0
 
         elif self.state == ElevatorState.DOOR_OPENING:
@@ -418,8 +470,32 @@ class Elevator:
                     )
                 )
 
-                # Enter DOOR_CLOSING (add obstruction delay if IR curtain tripped)
-                extra_delay = sensor_cfg.door_obstruction_delay_sec if obstructed else 0.0
+                # Transition to concrete DOOR_OPEN dwelling state
+                self.state = ElevatorState.DOOR_OPEN
+                self._door_timer = self.door_open_dwell_time
+
+        elif self.state == ElevatorState.DOOR_OPEN:
+            # Allow late-arriving calls at this floor to board seamlessly while doors are open
+            floor = int(round(self.current_floor))
+            waiting_here = [c for c in self.assigned_waiting if c.src == floor]
+            if waiting_here:
+                waiting_elsewhere = [c for c in self.assigned_waiting if c.src != floor]
+                waiting_here.sort(key=lambda c: c.time)
+                still_waiting: list[CallRequest] = []
+                for c in waiting_here:
+                    if self.can_board(c):
+                        c.pickup_time = now
+                        self.onboard.append(c)
+                    else:
+                        still_waiting.append(c)
+                self.assigned_waiting = waiting_elsewhere + still_waiting
+                self._ensure_route_completeness()
+
+            self._door_timer -= dt
+            if self._door_timer <= 1e-9:
+                extra_delay = (
+                    sensor_cfg.door_obstruction_delay_sec if self._current_stop_obstructed else 0.0
+                )
                 self.state = ElevatorState.DOOR_CLOSING
                 self._door_timer = self.config.close_time + extra_delay
 
@@ -432,27 +508,19 @@ class Elevator:
 
                 # Check if a new call arrived at this exact floor while doors were closing
                 floor = int(round(self.current_floor))
-                if self.route_stops and self.route_stops[0] == floor and self._has_service_at_floor(floor):
-                    self.route_stops.pop(0)
-                    self.state = ElevatorState.DOOR_OPENING
-                    self._door_timer = self.config.open_time
-                elif self.route_stops:
-                    next_floor = self.route_stops[0]
-                    if abs(next_floor - self.current_floor) < 1e-6:
-                        self.route_stops.pop(0)
-                        if self._has_service_at_floor(next_floor):
-                            self.state = ElevatorState.DOOR_OPENING
-                            self._door_timer = self.config.open_time
-                        else:
-                            self.state = ElevatorState.IDLE
-                            self.direction = Direction.IDLE
-                            self.idle_since = now
+                while self.route_stops and abs(self.route_stops[0] - self.current_floor) < 1e-6:
+                    same_floor = self.route_stops.pop(0)
+                    if self._has_service_at_floor(same_floor):
+                        self.state = ElevatorState.DOOR_OPENING
+                        self._door_timer = self.config.open_time
+                        break
+                if self.state == ElevatorState.DOOR_CLOSING:
+                    if self.route_stops:
+                        self._start_moving_to(self.route_stops[0])
                     else:
-                        self._start_moving_to(next_floor)
-                else:
-                    self.state = ElevatorState.IDLE
-                    self.direction = Direction.IDLE
-                    self.idle_since = now
+                        self.state = ElevatorState.IDLE
+                        self.direction = Direction.IDLE
+                        self.idle_since = now
 
         # Hard shaft safety clamp
         self.current_floor = max(

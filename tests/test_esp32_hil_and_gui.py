@@ -8,8 +8,13 @@ import urllib.request
 from pathlib import Path
 
 from src.allocators import ESP32BLEAllocator, ESP32WiFiAllocator, SmartDestinationDispatchAllocator
-from src.core import SimulationConfig
-from src.esp32_mock import start_mock_server_background
+from src.allocators.esp32_allocator import (
+    BLE_MAX_CHUNK_BYTES,
+    build_ble_init_chunks,
+    build_ble_state_chunks,
+)
+from src.core import Building, BuildingConfig, CallRequest, Direction, ElevatorConfig, ElevatorState, SimulationConfig
+from src.esp32_mock import MockESP32State, start_mock_server_background
 from src.generator import RequestGenerator
 from src.gui.server import create_gui_server
 from src.simulator import Simulator
@@ -98,6 +103,174 @@ def test_esp32_ble_graceful_fallback_without_hardware(monkeypatch) -> None:
     assert ble_alloc.fallback_calls == len(calls)
 
 
+class _MockBleakClient:
+    """In-memory mock BleakClient speaking the exact ESP32 BLE GATT compact protocol (I/E/S/A)."""
+
+    def __init__(self, address: str, timeout: float) -> None:
+        self.address = address
+        self.timeout = timeout
+        self.is_connected = False
+        self.connect_count = 0
+        self.frames_received: list[str] = []
+        self._notify_cb = None
+        self._last_reply = b""
+
+        # Shadow state matching esp32/src/main.cpp BLE handler
+        self._min_f = 0
+        self._max_f = 10
+        self._lobby = 0
+        self._elev_cfgs: list[ElevatorConfig] = []
+        self._building: Building | None = None
+        self._alloc = SmartDestinationDispatchAllocator(enable_idle_parking=False)
+
+    async def connect(self) -> None:
+        self.is_connected = True
+        self.connect_count += 1
+
+    async def disconnect(self) -> None:
+        self.is_connected = False
+
+    async def start_notify(self, _uuid: str, callback) -> None:
+        self._notify_cb = callback
+
+    async def stop_notify(self, _uuid: str) -> None:
+        self._notify_cb = None
+
+    async def read_gatt_char(self, _uuid: str) -> bytes:
+        return self._last_reply
+
+    async def write_gatt_char(self, _uuid: str, data: bytes, response: bool = True) -> None:
+        frame = data.decode("utf-8").strip()
+        assert len(data) <= 120, f"BLE frame exceeded 120B MTU safety limit: {len(data)}B ({frame})"
+        self.frames_received.append(frame)
+        reply = self._process_frame(frame)
+        self._last_reply = reply.encode("utf-8")
+        if self._notify_cb is not None:
+            self._notify_cb(0, bytearray(self._last_reply))
+
+    def _process_frame(self, frame: str) -> str:
+        if frame.startswith("I:"):
+            parts = [int(x) for x in frame[2:].split(",")]
+            self._min_f, self._max_f, self._lobby = parts[0], parts[1], parts[2]
+            self._elev_cfgs = []
+            self._building = None
+            return "OK,I"
+
+        if frame.startswith("E:"):
+            p = frame[2:].split(",")
+            self._elev_cfgs.append(
+                ElevatorConfig(
+                    id=int(p[0]),
+                    speed=float(p[1]) / 10.0,
+                    open_time=float(p[2]) / 10.0,
+                    close_time=float(p[3]) / 10.0,
+                    start_time=float(p[4]) / 10.0,
+                    stop_time=float(p[5]) / 10.0,
+                    capacity_passengers=int(p[6]),
+                    max_weight_kg=float(p[7]),
+                    min_floor=int(p[8]),
+                    max_floor=int(p[9]),
+                    initial_floor=int(p[10]),
+                )
+            )
+            self._building = Building(
+                BuildingConfig("MockBLE", self._min_f, self._max_f, self._lobby),
+                self._elev_cfgs,
+            )
+            self._alloc.initialize(self._building)
+            return "OK,E"
+
+        if frame.startswith("S:"):
+            assert self._building is not None
+            code_to_state = {
+                0: ElevatorState.IDLE,
+                1: ElevatorState.MOVING,
+                2: ElevatorState.DOOR_OPENING,
+                3: ElevatorState.DOOR_OPEN,
+                4: ElevatorState.DOOR_CLOSING,
+            }
+            for rec in frame[2:].split(";"):
+                if not rec:
+                    continue
+                f = rec.split(",")
+                elev = self._building.get_elevator(int(f[0]))
+                elev.current_floor = float(f[1]) / 10.0
+                elev.state = code_to_state.get(int(f[2]), ElevatorState.IDLE)
+                elev.direction = Direction(int(f[3]))
+                elev.route_stops = [] if f[5] == "-" else [int(x) for x in f[5].split("/")]
+            return "OK,S"
+
+        if frame.startswith("A:"):
+            assert self._building is not None
+            p = frame[2:].split(",")
+            req_id, src, target, call_t = int(p[0]), int(p[1]), int(p[2]), float(p[3])
+            if src == target or call_t < 0.0:
+                return "ERR,INVALID_CALL"
+            call = CallRequest(call_id=req_id, time=call_t, src=src, target=target, weight_kg=75.0)
+            eid = self._alloc.allocate(call, self._building, call_t)
+            return f"{eid},4.20,145"
+
+        return "ERR,UNKNOWN"
+
+
+def test_esp32_ble_end_to_end_persistent_session_and_state_sync(monkeypatch) -> None:
+    """Verify full BLE HIL session: single persistent connect, <120B chunks, live S: sync & A: alloc."""
+    cfg = SimulationConfig.from_json(CONFIG_DIR / "default_building.json")
+    calls = RequestGenerator(cfg).generate()[:30]
+
+    created_clients: list[_MockBleakClient] = []
+
+    def _factory(address: str, timeout: float) -> _MockBleakClient:
+        c = _MockBleakClient(address, timeout)
+        created_clients.append(c)
+        return c
+
+    ble_alloc = ESP32BLEAllocator(
+        device_name="Mock-SmartElevator-ESP32",
+        timeout_ms=1500,
+        allow_fallback=False,
+        client_factory=_factory,
+    )
+
+    async def _mock_discover(self):
+        return "AA:BB:CC:DD:EE:FF"
+
+    monkeypatch.setattr(ESP32BLEAllocator, "_discover_device", _mock_discover)
+
+    sim = Simulator(cfg, ble_alloc, dt=0.1)
+    sim.load_requests(calls)
+    res = sim.run()
+
+    assert res.metrics.completed_requests == len(calls)
+    assert ble_alloc.remote_calls_succeeded == len(calls)
+    assert ble_alloc.fallback_calls == 0
+    assert ble_alloc.state_sync_frames_sent >= len(calls)
+    assert len(created_clients) == 1
+    assert created_clients[0].connect_count == 1  # Strictly persistent single connection!
+    assert any(f.startswith("I:") for f in created_clients[0].frames_received)
+    assert any(f.startswith("E:") for f in created_clients[0].frames_received)
+    assert any(f.startswith("S:") for f in created_clients[0].frames_received)
+    assert any(f.startswith("A:") for f in created_clients[0].frames_received)
+
+
+def test_esp32_mock_server_rejects_invalid_allocate_inputs() -> None:
+    """Mock ESP32 state handler rejects src == target and negative time with structured ERROR."""
+    cfg = SimulationConfig.from_json(CONFIG_DIR / "default_building.json")
+    state = MockESP32State()
+    from src.allocators.esp32_allocator import build_init_payload
+
+    b = Building(cfg.building, cfg.elevators)
+    assert state.handle_command(build_init_payload(b))["status"] == "OK"
+
+    resp_same = state.handle_command({"cmd": "ALLOCATE", "time": 1.0, "src": 5, "target": 5})
+    assert resp_same["status"] == "ERROR"
+    assert resp_same["elevator_id"] == -1
+
+    resp_neg = state.handle_command({"cmd": "ALLOCATE", "time": -3.0, "src": 0, "target": 5})
+    assert resp_neg["status"] == "ERROR"
+    assert resp_neg["elevator_id"] == -1
+
+
 def test_gui_server_http_endpoints_and_live_injection() -> None:
     srv, ctrl = create_gui_server(CONFIG_DIR / "default_building.json", "smart", "127.0.0.1", 0)
     port = srv.server_address[1]
@@ -115,17 +288,19 @@ def test_gui_server_http_endpoints_and_live_injection() -> None:
             state = json.loads(resp.read().decode("utf-8"))
             assert state["selected_scenario"] == "default_building"
             assert len(state["building"]["elevators"]) == 4
+            assert "fcfs" in state["available_allocators"]
+            assert "esp32_ble" in state["available_allocators"]
 
         # Switch scenario & allocator live
         req_cfg = urllib.request.Request(
             base + "/api/configure",
-            data=json.dumps({"scenario": "morning_up_peak", "allocator": "scan_look"}).encode(),
+            data=json.dumps({"scenario": "morning_up_peak", "allocator": "fcfs"}).encode(),
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(req_cfg) as resp:
             updated = json.loads(resp.read().decode("utf-8"))
             assert updated["selected_scenario"] == "morning_up_peak"
-            assert updated["selected_allocator"] == "scan_look"
+            assert updated["selected_allocator"] == "fcfs"
 
         # Inject a manual live call
         req_inj = urllib.request.Request(
@@ -138,6 +313,19 @@ def test_gui_server_http_endpoints_and_live_injection() -> None:
             assert injected["last_injection"]["src"] == 0
             assert injected["last_injection"]["target"] == 12
             assert injected["last_injection"]["elevator_id"] is not None
+
+        # Verify live CSV export endpoint (combined + requests + stops)
+        for fmt in ("combined", "requests", "stops"):
+            with urllib.request.urlopen(f"{base}/api/export?format={fmt}") as resp:
+                assert resp.status == 200
+                assert "text/csv" in resp.headers.get("Content-Type", "")
+                body = resp.read().decode("utf-8")
+                if fmt == "combined":
+                    assert "REQUEST," in body
+                elif fmt == "requests":
+                    assert "time,src,target,elevator_id" in body
+                else:
+                    assert "time,floor,elevator_id" in body
     finally:
         ctrl.shutdown()
         srv.shutdown()

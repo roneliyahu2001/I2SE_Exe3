@@ -23,7 +23,7 @@ SCENARIOS = [
 
 
 @pytest.mark.parametrize("scenario_file", SCENARIOS)
-@pytest.mark.parametrize("allocator_name", ["nearest", "scan_look", "smart"])
+@pytest.mark.parametrize("allocator_name", ["fcfs", "nearest", "scan_look", "smart"])
 def test_simulation_invariants_across_all_scenarios(
     scenario_file: str,
     allocator_name: str,
@@ -59,8 +59,8 @@ def test_simulation_invariants_across_all_scenarios(
         assert 0 <= s.onboard_after <= ec.capacity_passengers
         assert 0.0 <= s.weight_after_kg <= ec.max_weight_kg + 1e-5
 
-    # Invariant 4: Exported CSV outputs strictly match required formats
-    exported = result.export_csvs(tmp_path)
+    # Invariant 4: Exported CSV outputs strictly match required formats (both separate & combined)
+    exported = result.export_csvs(tmp_path, include_combined=True)
     with exported["allocated_requests"].open("r", encoding="utf-8") as fh:
         alloc_rows = list(csv.reader(fh))
     assert alloc_rows[0] == ["time", "src", "target", "elevator_id"]
@@ -84,6 +84,33 @@ def test_simulation_invariants_across_all_scenarios(
         assert eid_v in elev_map
         assert elev_map[eid_v].min_floor <= fl_v <= elev_map[eid_v].max_floor
         prev_st = st_val
+
+    # Combined chronological output compliance (REQUEST + STOP interleaved)
+    assert exported["combined_simulation_output"].exists()
+    assert exported["simulation_output"].exists()
+    with exported["combined_simulation_output"].open("r", encoding="utf-8") as fh:
+        comb_rows = list(csv.reader(fh))
+    assert len(comb_rows) == len(calls) + len(result.stop_events)
+    prev_ct = -1.0
+    req_count = 0
+    stop_count = 0
+    for row in comb_rows:
+        tag = row[0]
+        ct = float(row[1])
+        assert ct >= prev_ct - 1e-6
+        prev_ct = ct
+        if tag == "REQUEST":
+            assert len(row) == 5
+            assert int(row[4]) in elev_map
+            req_count += 1
+        elif tag == "STOP":
+            assert len(row) == 4
+            assert int(row[3]) in elev_map
+            stop_count += 1
+        else:
+            pytest.fail(f"Unexpected combined CSV tag: {tag}")
+    assert req_count == len(calls)
+    assert stop_count == len(result.stop_events)
 
 
 def test_strict_online_no_future_lookahead() -> None:
@@ -122,3 +149,35 @@ def test_live_call_injection() -> None:
     assert injected.elevator_id is not None
     res = sim.run()
     assert res.metrics.completed_requests == 1
+
+
+def test_fail_fast_validation_on_csv_load_and_simulator(tmp_path: Path) -> None:
+    """Out-of-bounds floors, overweight passengers, and bad CSV rows fail immediately at load time."""
+    cfg = SimulationConfig.from_json(CONFIG_DIR / "default_building.json")
+
+    # 1. CSV out-of-bounds floor fails immediately in RequestGenerator.load_csv
+    bad_floor_csv = tmp_path / "bad_floor.csv"
+    bad_floor_csv.write_text("time,src,target\n1.0,0,99\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="out of building bounds"):
+        RequestGenerator.load_csv(bad_floor_csv, config=cfg)
+
+    # 2. CSV src == target fails immediately
+    bad_same_csv = tmp_path / "bad_same.csv"
+    bad_same_csv.write_text("time,src,target\n1.0,5,5\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="cannot equal target"):
+        RequestGenerator.load_csv(bad_same_csv, config=cfg)
+
+    # 3. CSV negative time fails immediately
+    bad_time_csv = tmp_path / "bad_time.csv"
+    bad_time_csv.write_text("time,src,target\n-2.0,0,5\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="negative call time"):
+        RequestGenerator.load_csv(bad_time_csv, config=cfg)
+
+    # 4. Simulator.load_requests rejects out-of-bounds floor
+    sim = Simulator(cfg, AllocatorFactory.create("smart", cfg), dt=0.1)
+    with pytest.raises(ValueError, match="out of building bounds"):
+        sim.load_requests([CallRequest(1, 1.0, 0, 50, 75.0)])
+
+    # 5. Simulator.load_requests rejects overweight passenger exceeding max elevator weight limit
+    with pytest.raises(ValueError, match="exceeds max eligible elevator weight limit"):
+        sim.load_requests([CallRequest(1, 1.0, 0, 5, 1500.0)])

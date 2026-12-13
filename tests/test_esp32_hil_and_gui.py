@@ -291,10 +291,11 @@ def test_esp32_wifi_keeps_connection_alive_on_transient_timeout_and_skips_stale_
                 if not raw:
                     break
                 req = json.loads(raw.decode("utf-8"))
-                # Delay ONLY the 2nd ALLOCATE beyond client timeout (150ms > 80ms)
+                # Delay ONLY the 2nd ALLOCATE slightly beyond client timeout (110ms > 80ms),
+                # leaving plenty of margin (< 80ms) for the 3rd call to skip stale seq #2 and succeed.
                 if req.get("cmd") == "ALLOCATE" and not slow_call_triggered["done"] and state.allocations_handled == 1:
                     slow_call_triggered["done"] = True
-                    _time.sleep(0.16)
+                    _time.sleep(0.11)
                 resp = state.handle_command(req)
                 self.wfile.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
                 self.wfile.flush()

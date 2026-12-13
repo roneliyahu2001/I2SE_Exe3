@@ -120,6 +120,7 @@ classDiagram
         +allocate(call: CallRequest, building: Building, current_time: float) int
         +get_planned_route(elevator_id: int) Optional~list~int~~
         +on_step(building: Building, current_time: float) None
+        +get_telemetry() Optional~dict~
         +close() None
     }
 
@@ -159,6 +160,7 @@ classDiagram
         +Allocator fallback
         +initialize(building) None
         +allocate(call, building, current_time) int
+        +get_telemetry() dict
         +close() None
     }
 
@@ -310,11 +312,9 @@ sequenceDiagram
 
     Note over Sim,ESP: Online Allocation Phase (per arriving call)
     Sim->>Proxy: allocate(call, building, t)
-    alt WiFi TCP Mode
-        Proxy->>Link: {"cmd":"STATE","time":t,"elevators":[...]}
-        ESP-->>Proxy: {"status":"OK"}
-        Proxy->>Link: {"cmd":"ALLOCATE","time":t,"src":0,"target":12,"weight_kg":75.0}
-        ESP-->>Proxy: {"status":"OK","elevator_id":2,"estimated_wait":5.8,"compute_us":132,"route":[0,12]}
+    alt WiFi TCP Mode (Fused Single-RTT + seq)
+        Proxy->>Link: {"cmd":"ALLOCATE","seq":2,"time":t,"src":0,"target":12,"weight_kg":75.0,"elevators":[{"id":0,"f":3.2,"d":1,"st":1,"m":1,"dt":0.0,"rd":0.0,"s":[5],"o":[...],"w":[...]}]}
+        ESP-->>Proxy: {"seq":2,"status":"OK","elevator_id":2,"estimated_wait":5.8,"compute_us":132,"route":[0,12]}
     else BLE GATT Mode
         Proxy->>Link: S:0,32,1,1,2,5/10;1,0,0,0,0,-;... (<120B)
         ESP-->>Proxy: OK,S
@@ -364,7 +364,7 @@ sequenceDiagram
   - `to_snapshot() -> dict`
 
 ### 5.5 `src/allocators/`
-- **`Allocator` (ABC)**: `initialize(building)`, `allocate(call, building, current_time) -> int`, `get_planned_route(elevator_id) -> Optional[list[int]]`, `on_step(building, current_time)`, `close()`.
+- **`Allocator` (ABC)**: `initialize(building)`, `allocate(call, building, current_time) -> int`, `get_planned_route(elevator_id) -> Optional[list[int]]`, `on_step(building, current_time)`, `get_telemetry() -> Optional[dict]`, `close()`.
 - **`FCFSAllocator`**: First-Come, First-Served baseline picking earliest available car and appending `[src, target]` strictly at tail (no ride-sharing).
 - **`NearestCarAllocator`**: Distance + queue + load + direction heuristic.
 - **`ScanLookAllocator`**: Direction-aware LOOK/SCAN sweep ETA heuristic.
@@ -376,7 +376,8 @@ sequenceDiagram
   - `_simulate_route_cost(elev: Elevator, route: list[int], onboard: list[CallRequest], waiting: list[CallRequest], current_time: float) -> float` (handles active `DOOR_OPENING` & `DOOR_OPEN` cycles accurately)
   - `detect_traffic_mode(building: Building, current_time: float) -> str`
   - `on_step(building: Building, current_time: float) -> None` (fixed-fleet-index thrashing-free idle parking)
-- **`ESP32WiFiAllocator` & `ESP32BLEAllocator`**: HIL proxy allocators over TCP JSON and persistent-session BLE GATT with chunked init, live state sync, and local fallback.
+- **`ESP32WiFiAllocator`**: Persistent TCP JSON proxy supporting fused single-RTT `ALLOCATE` + full compact fleet sync (`f,d,st,m,dt,rd,s,o,w`), sequence-ID (`seq`) stale-reply protection, direct outbound (`--esp32-host`) and Reverse LAN Listener (`0.0.0.0:8765`) modes, live `get_telemetry()`, and rate-limited local fallback. Works identically across physical ESP32 (`esp32_physical/`), Wokwi (`esp32/`), and Python Mock (`src/esp32_mock/`).
+- **`ESP32BLEAllocator`**: Persistent-session BLE GATT proxy (`BleakClient`) with MTU 512 negotiation, `<120B` chunked `I:`/`E:`/`S:`/`A:` frames, live state sync, and local fallback.
 - **`AllocatorFactory.create(name: str, config: Optional[SimulationConfig] = None) -> Allocator`**.
 
 ### 5.6 `src/generator/request_generator.py`
@@ -391,7 +392,7 @@ sequenceDiagram
   - `inject_call(src: int, target: int, weight_kg: Optional[float] = None) -> CallRequest`
   - `step() -> bool`
   - `run(max_extra_time: float = 900.0) -> SimulationResult`
-  - `get_state_snapshot() -> dict`
+  - `get_state_snapshot() -> dict` (includes live `allocator_telemetry` when running ESP32 HIL)
 - **`OutputWriter`**:
   - `write_allocated_requests(calls, path)` $\rightarrow$ `time,src,target,elevator_id`
   - `write_elevator_stops(stops, path)` $\rightarrow$ `time,floor,elevator_id`

@@ -6,8 +6,8 @@ The **Smart Elevator Allocation System** is designed around a decoupled, modular
 
 Because the allocation engine sits behind a strict `Allocator` Strategy interface, the exact same simulator, test suite, and real-time GUI can seamlessly switch between:
 - Local Python algorithms (`FCFSAllocator`, `NearestCarAllocator`, `ScanLookAllocator`, `SmartDestinationDispatchAllocator`)
-- Remote **ESP32 Hardware-in-the-Loop** allocators communicating over **WiFi (TCP/JSON)** or **Bluetooth Low Energy (BLE GATT with persistent session & live state sync)**
-- A local **ESP32 Mock Server** implementing the identical wire protocol for deterministic CI testing without physical hardware.
+- **Physical ESP32 Hardware-in-the-Loop** (`esp32_physical/` Arduino IDE sketch over 2.4 GHz WiFi Hotspot via direct `--esp32-host` or Reverse LAN Listener `0.0.0.0:8765`, plus PlatformIO WiFi/BLE in `esp32/`)
+- **Digital ESP32 Execution** via either the compiled **Wokwi ESP32 Simulator** (`esp32/wokwi.toml`) or the pure-Python **Mock ESP32 Server** (`src/esp32_mock/`) implementing the exact same TCP/JSON wire protocol.
 
 ---
 
@@ -52,11 +52,13 @@ flowchart TB
         Iface --> BleProxy
     end
 
-    subgraph Embedded["4. ESP32 Embedded Microcontroller (C++)"]
-        ESP["ESP32 Firmware\nWiFi TCP / NimBLE GATT Server"]
+    subgraph Embedded["4. ESP32 Subsystems (Digital & Physical)"]
+        ESPPhys["Physical ESP32 Chip\nesp32_physical/ (Arduino IDE, mini_json.h)"]
+        ESPDig["Digital Wokwi / PlatformIO ESP32\nesp32/ (WiFi TCP / NimBLE GATT)"]
         CppAlgo["On-Chip Smart DD-MCT\nC++ Allocator"]
-        MockESP["PC Mock ESP32 Server\n(CI & HIL Testing)"]
-        ESP --> CppAlgo
+        MockESP["Digital Python Mock ESP32\nsrc/esp32_mock/ (CI & Local HIL)"]
+        ESPPhys --> CppAlgo
+        ESPDig --> CppAlgo
     end
 
     subgraph Outputs["5. Visualization, Exporters & Analytics"]
@@ -68,10 +70,11 @@ flowchart TB
         Bench["Benchmark & Chart Suite\nmatplotlib PNGs + RESULTS.md"]
     end
 
-    Sim <-->|"Online Call & State"| Iface
-    WifiProxy <-->|"TCP JSON Protocol"| ESP
-    WifiProxy <-.->|"HIL Test Mode"| MockESP
-    BleProxy <-->|"Compact BLE GATT (<120B)"| ESP
+    Sim <-->|"Online Call, State & Telemetry"| Iface
+    WifiProxy <-->|"Fused TCP JSON + seq\n(Direct or 0.0.0.0 Reverse LAN)"| ESPPhys
+    WifiProxy <-.->|"Wokwi localhost:8765"| ESPDig
+    WifiProxy <-.->|"Digital Mock Mode"| MockESP
+    BleProxy <-->|"Compact BLE GATT (<120B)"| ESPDig
 
     Sim -->|"Observer Events"| GUI
     Sim --> AllocCSV
@@ -105,16 +108,22 @@ flowchart TB
 - Implements the **Strategy Pattern** via the `Allocator` abstract base class and a **Factory Pattern** (`AllocatorFactory`) for instantiating algorithms (`smart`, `scan_look`, `nearest`, `fcfs`, `esp32_wifi`, `esp32_ble`) from CLI/GUI/JSON config.
 - Core algorithm (`SmartDestinationDispatchAllocator`) performs exact marginal total-journey-time insertion (`DD-MCT`) with destination clustering, anti-starvation aging, load feasibility checks, `DOOR_OPENING`/`DOOR_OPEN`-aware cost modeling, and thrashing-free adaptive idle parking.
 
-### 3.5 Hardware-in-the-Loop (HIL) & ESP32 Embedded Subsystem (`esp32/`, `src/allocators/esp32_allocator.py`, `src/esp32_mock/`)
-- Uses the **Adapter / Proxy Pattern** so the simulator treats a remote ESP32 identically to a local algorithm.
-- **WiFi TCP JSON Protocol**: supports `INIT`, `STATE`, `ALLOCATE`, and `PING` newline-delimited JSON commands.
-- **BLE GATT Compact Protocol**: maintains a persistent `BleakClient` session with MTU 512 negotiation and `<120`-byte chunked frames (`I:` building header, `E:` per-elevator config, `S:` live fleet state sync, `A:` allocate request).
-- Includes input validation guards (`src != target`, `time >= 0`), automatic reconnect, timeout handling, and graceful local fallback if hardware disconnects.
+### 3.5 Hardware-in-the-Loop (HIL) & ESP32 Subsystem (Digital & Physical)
+- Uses the **Adapter / Proxy Pattern** (`ESP32WiFiAllocator`, `ESP32BLEAllocator`) so the simulator treats any digital or physical ESP32 identically to a local algorithm.
+- **Three Drop-In ESP32 Targets**:
+  1. **`src/esp32_mock/` (Digital Python Mock)**: Instant local TCP/JSON server (`python main.py mock-esp32`) for hardware-free demos and CI tests.
+  2. **`esp32/` (Digital Wokwi + PlatformIO Firmware)**: Compiled C++17 firmware with `wokwi.toml`/`diagram.json` for Wokwi simulation (`localhost:8765`) as well as PlatformIO WiFi, BLE, and Dual builds.
+  3. **`esp32_physical/` (Physical ESP32 Chip)**: Standalone zero-external-dependency Arduino IDE sketch (`esp32_physical.ino` + `mini_json.h`) deployed on the physical board over 2.4 GHz WiFi Hotspot with structured Serial COP diagnostics.
+- **WiFi TCP JSON Protocol (Fused Fast Path)**:
+  - `INIT` (once on connect/reconnect), **fused single-round-trip `ALLOCATE`** carrying a full compact fleet snapshot (`f,d,st,m,dt,rd,s,o,w` + `[src,target,time,weight]` tuples) and sequence ID `seq` to safely discard stale replies across transient timeouts (while remaining backward-compatible with standalone `STATE` and `PING`).
+  - Supports both **direct outbound connections** (`--esp32-host <ESP32_IP>`) and **Reverse LAN Listener** mode (`0.0.0.0:8765` accepting inbound connections from a physical ESP32 dialing `SERVER_IP`).
+- **BLE GATT Compact Protocol**: maintains a persistent `BleakClient` session with MTU 512 negotiation and `<120`-byte chunked frames (`I:`, `E:`, `S:`, `A:`).
+- Exposes live hardware telemetry (`get_telemetry()` — remote OK count, fallback count, average/last RTT ms, on-chip `compute_us`, connection status) to both CLI summaries and the Web GUI header badge (`hilBadge`).
 
 ### 3.6 Real-Time Interactive GUI (`src/gui/`)
-- Zero-build, dependency-free **Python HTTP + JSON state backend** serving a crisp dark-mode **HTML5 Canvas** building dashboard.
-- Renders elevator shafts, continuous cabin positions, animated sliding doors, live load-cell meters, direction indicators, destination badges, lobby waiting queues, and real-time KPI sparklines.
-- Supports interactive Play/Pause, 1x–50x speed control, Reset, live algorithm switching (including `fcfs` and `esp32_ble`), scenario switching, manual real-time call injection (`src -> target`), and one-click **Export Simulation CSV**.
+- Zero-build, dependency-free **Python HTTP + JSON state backend** (bound to `0.0.0.0` by default for LAN/Hotspot access) serving a crisp dark-mode **HTML5 Canvas** building dashboard.
+- Renders elevator shafts, continuous cabin positions, animated sliding doors, live load-cell meters, direction indicators, destination badges, lobby waiting queues, live **ESP32 HIL telemetry badge** (`ESP32: X OK | Fallback: Y | RTT Zms`), and real-time KPI sparklines.
+- Supports interactive Play/Pause, 1x–50x speed control, Reset, live algorithm switching (including `fcfs`, `esp32_wifi`, `esp32_ble`), `--esp32-host` override, scenario switching, manual real-time call injection (`src -> target`), and one-click **Export Simulation CSV**.
 
 ### 3.7 Output Exporter & Benchmark Analytics (`src/simulator/output_writer.py`, `scripts/run_benchmarks.py`)
 - Emits dual-format compliant CSV deliverables:

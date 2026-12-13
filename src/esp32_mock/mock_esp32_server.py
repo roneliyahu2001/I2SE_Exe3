@@ -24,17 +24,92 @@ class MockESP32State:
         self.commands_handled: int = 0
         self.allocations_handled: int = 0
 
+    @staticmethod
+    def _parse_rider_call(raw: Any, call_id: int, elevator_id: int) -> CallRequest:
+        """Parse either legacy verbose dict or compact `[src, target, time, weight_kg]` array."""
+        if isinstance(raw, (list, tuple)):
+            return CallRequest(
+                call_id=call_id,
+                src=int(raw[0]),
+                target=int(raw[1]),
+                time=float(raw[2]),
+                weight_kg=float(raw[3]) if len(raw) > 3 else 75.0,
+                elevator_id=elevator_id,
+            )
+        return CallRequest(
+            call_id=call_id,
+            time=float(raw["time"]),
+            src=int(raw["src"]),
+            target=int(raw["target"]),
+            weight_kg=float(raw.get("weight_kg", 75.0)),
+            elevator_id=elevator_id,
+        )
+
+    def _apply_elevators_state(self, elevators_payload: list[dict[str, Any]]) -> None:
+        """Apply full or delta elevator state updates (supports both verbose and compact keys)."""
+        assert self.building is not None
+        code_to_state = {
+            0: ElevatorState.IDLE,
+            1: ElevatorState.MOVING,
+            2: ElevatorState.DOOR_OPENING,
+            3: ElevatorState.DOOR_OPEN,
+            4: ElevatorState.DOOR_CLOSING,
+        }
+        for eo in elevators_payload:
+            elev = self.building.get_elevator(int(eo["id"]))
+            cur_floor = eo["current_floor"] if "current_floor" in eo else eo.get("f", 0.0)
+            direction = eo["direction"] if "direction" in eo else eo.get("d", 0)
+            is_moving = eo["is_moving"] if "is_moving" in eo else bool(eo.get("m", 0))
+            rem_door = (
+                eo["remaining_door_time"] if "remaining_door_time" in eo else eo.get("rd", 0.0)
+            )
+            stops = eo["route_stops"] if "route_stops" in eo else eo.get("s", [])
+            onboard_raw = eo["onboard"] if "onboard" in eo else eo.get("o", [])
+            waiting_raw = eo["waiting"] if "waiting" in eo else eo.get("w", [])
+
+            elev.current_floor = float(cur_floor)
+            elev.direction = Direction(int(direction))
+            if "st" in eo:
+                elev.state = code_to_state.get(int(eo["st"]), ElevatorState.IDLE)
+                elev._door_timer = float(eo.get("dt", rem_door))
+            else:
+                rem_door_f = float(rem_door)
+                elev.state = (
+                    ElevatorState.MOVING
+                    if bool(is_moving)
+                    else (ElevatorState.DOOR_CLOSING if rem_door_f > 0 else ElevatorState.IDLE)
+                )
+                elev._door_timer = rem_door_f
+            elev.route_stops = [int(f) for f in stops]
+            elev.onboard = [
+                self._parse_rider_call(p, idx, elev.id)
+                for idx, p in enumerate(onboard_raw, start=1)
+            ]
+            elev.assigned_waiting = [
+                self._parse_rider_call(w, idx + 1000, elev.id)
+                for idx, w in enumerate(waiting_raw, start=1)
+            ]
+
+    @staticmethod
+    def _with_seq(resp: dict[str, Any], req: dict[str, Any]) -> dict[str, Any]:
+        if "seq" in req:
+            resp["seq"] = req["seq"]
+        return resp
+
     def handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             self.commands_handled += 1
             cmd = req.get("cmd", "")
 
             if cmd == "PING":
-                return {
-                    "status": "OK",
-                    "device": "MockESP32-SmartElevator",
-                    "elevators": len(self.building.elevators) if self.building else 0,
-                }
+                return self._with_seq(
+                    {
+                        "status": "OK",
+                        "device": "MockESP32-SmartElevator",
+                        "elevators": len(self.building.elevators) if self.building else 0,
+                    },
+                    req,
+                )
 
             if cmd == "INIT":
                 b_cfg = BuildingConfig(
@@ -61,54 +136,33 @@ class MockESP32State:
                 ]
                 self.building = Building(b_cfg, elev_cfgs)
                 self.allocator.initialize(self.building)
-                return {"status": "OK", "elevators": len(self.building.elevators)}
+                return self._with_seq(
+                    {"status": "OK", "elevators": len(self.building.elevators)},
+                    req,
+                )
 
             if cmd == "STATE":
                 if self.building is None:
-                    return {"status": "ERROR", "error": "Not initialized (send INIT first)"}
-
-                for eo in req.get("elevators", []):
-                    elev = self.building.get_elevator(int(eo["id"]))
-                    elev.current_floor = float(eo["current_floor"])
-                    elev.direction = Direction(int(eo["direction"]))
-                    elev.state = (
-                        ElevatorState.MOVING
-                        if bool(eo.get("is_moving", False))
-                        else (
-                            ElevatorState.DOOR_CLOSING
-                            if float(eo.get("remaining_door_time", 0.0)) > 0
-                            else ElevatorState.IDLE
-                        )
+                    return self._with_seq(
+                        {"status": "ERROR", "error": "Not initialized (send INIT first)"},
+                        req,
                     )
-                    elev._door_timer = float(eo.get("remaining_door_time", 0.0))
-                    elev.route_stops = [int(f) for f in eo.get("route_stops", [])]
-                    elev.onboard = [
-                        CallRequest(
-                            call_id=idx,
-                            time=float(p["time"]),
-                            src=int(p["src"]),
-                            target=int(p["target"]),
-                            weight_kg=float(p.get("weight_kg", 75.0)),
-                            elevator_id=elev.id,
-                        )
-                        for idx, p in enumerate(eo.get("onboard", []), start=1)
-                    ]
-                    elev.assigned_waiting = [
-                        CallRequest(
-                            call_id=idx + 1000,
-                            time=float(w["time"]),
-                            src=int(w["src"]),
-                            target=int(w["target"]),
-                            weight_kg=float(w.get("weight_kg", 75.0)),
-                            elevator_id=elev.id,
-                        )
-                        for idx, w in enumerate(eo.get("waiting", []), start=1)
-                    ]
-                return {"status": "OK"}
+                self._apply_elevators_state(req.get("elevators", []))
+                return self._with_seq({"status": "OK"}, req)
 
             if cmd == "ALLOCATE":
                 if self.building is None:
-                    return {"status": "ERROR", "error": "Not initialized (send INIT first)", "elevator_id": -1}
+                    return self._with_seq(
+                        {
+                            "status": "ERROR",
+                            "error": "Not initialized (send INIT first)",
+                            "elevator_id": -1,
+                        },
+                        req,
+                    )
+
+                if "elevators" in req:
+                    self._apply_elevators_state(req["elevators"])
 
                 call_time = float(req.get("time", -1.0))
                 src = int(req.get("src", 0))
@@ -116,29 +170,41 @@ class MockESP32State:
                 weight_kg = float(req.get("weight_kg", 75.0))
 
                 if src == target:
-                    return {
-                        "status": "ERROR",
-                        "error": f"Invalid ALLOCATE: src ({src}) cannot equal target ({target})",
-                        "elevator_id": -1,
-                    }
+                    return self._with_seq(
+                        {
+                            "status": "ERROR",
+                            "error": f"Invalid ALLOCATE: src ({src}) cannot equal target ({target})",
+                            "elevator_id": -1,
+                        },
+                        req,
+                    )
                 if call_time < 0.0:
-                    return {
-                        "status": "ERROR",
-                        "error": f"Invalid ALLOCATE: negative time ({call_time})",
-                        "elevator_id": -1,
-                    }
+                    return self._with_seq(
+                        {
+                            "status": "ERROR",
+                            "error": f"Invalid ALLOCATE: negative time ({call_time})",
+                            "elevator_id": -1,
+                        },
+                        req,
+                    )
                 if weight_kg <= 0.0:
-                    return {
-                        "status": "ERROR",
-                        "error": f"Invalid ALLOCATE: weight_kg ({weight_kg}) must be positive",
-                        "elevator_id": -1,
-                    }
+                    return self._with_seq(
+                        {
+                            "status": "ERROR",
+                            "error": f"Invalid ALLOCATE: weight_kg ({weight_kg}) must be positive",
+                            "elevator_id": -1,
+                        },
+                        req,
+                    )
                 if not self.building.eligible_elevators(src, target):
-                    return {
-                        "status": "ERROR",
-                        "error": f"No eligible elevator serves {src} -> {target}",
-                        "elevator_id": -1,
-                    }
+                    return self._with_seq(
+                        {
+                            "status": "ERROR",
+                            "error": f"No eligible elevator serves {src} -> {target}",
+                            "elevator_id": -1,
+                        },
+                        req,
+                    )
 
                 t0 = time.perf_counter()
                 call = CallRequest(
@@ -158,15 +224,18 @@ class MockESP32State:
                     2,
                 )
                 self.allocations_handled += 1
-                return {
-                    "status": "OK",
-                    "elevator_id": eid,
-                    "estimated_wait": est_wait,
-                    "compute_us": compute_us,
-                    "route": route,
-                }
+                return self._with_seq(
+                    {
+                        "status": "OK",
+                        "elevator_id": eid,
+                        "estimated_wait": est_wait,
+                        "compute_us": compute_us,
+                        "route": route,
+                    },
+                    req,
+                )
 
-            return {"status": "ERROR", "error": f"Unknown command: {cmd}"}
+            return self._with_seq({"status": "ERROR", "error": f"Unknown command: {cmd}"}, req)
 
 
 class MockESP32TCPServer(socketserver.ThreadingTCPServer):
@@ -210,7 +279,7 @@ def start_mock_server_background(
     return server, thread
 
 
-def run_mock_server(host: str = "127.0.0.1", port: int = 8765) -> None:
+def run_mock_server(host: str = "0.0.0.0", port: int = 8765) -> None:
     """Run the Mock ESP32 server in the foreground until Ctrl+C."""
     server = MockESP32TCPServer((host, port))
     print(f"[mock-esp32] Listening on tcp://{host}:{port} (exact ESP32 JSON wire protocol)")

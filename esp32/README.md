@@ -52,20 +52,21 @@ pio device monitor -b 115200
    ```
    Reply: `{"status":"OK","elevators":4}`
 
-2. **Sync Live Fleet Telemetry (`STATE`)** — sent before each allocation:
+2. **Fused Single-Round-Trip Delta Sync + Allocation (`ALLOCATE`)** — default fast path:
+   `ALLOCATE` carries an optional `"elevators"` array containing only elevators whose state changed since the last acknowledged call (using compact keys `f,d,m,rd,s,o,w` and `[src,target,time,weight]` tuples, while remaining 100% backward-compatible with standalone `STATE` and verbose keys):
+   ```json
+   {"cmd":"ALLOCATE","seq":2,"time":12.5,"src":0,"target":8,"weight_kg":75.0,"elevators":[{"id":0,"f":3.2,"d":1,"m":1,"rd":0.0,"s":[5,9],"o":[[0,5,2.1,76.0]],"w":[]}]}
+   ```
+   Reply (echoing `seq` for stale-reply protection across transient timeouts):
+   ```json
+   {"seq":2,"status":"OK","elevator_id":2,"estimated_wait":6.4,"compute_us":145,"route":[0,8]}
+   ```
+
+3. **Standalone State Sync (`STATE`)** — optional/backward-compatible:
    ```json
    {"cmd":"STATE","time":12.5,"elevators":[{"id":0,"current_floor":3.2,"direction":1,"is_moving":true,"remaining_door_time":0.0,"route_stops":[5,9],"onboard":[...],"waiting":[...]}]}
    ```
    Reply: `{"status":"OK"}`
-
-3. **Request Allocation (`ALLOCATE`)**:
-   ```json
-   {"cmd":"ALLOCATE","time":12.5,"src":0,"target":8,"weight_kg":75.0}
-   ```
-   Reply:
-   ```json
-   {"status":"OK","elevator_id":2,"estimated_wait":6.4,"compute_us":145,"route":[0,8]}
-   ```
 
 ### BLE GATT Mode (`SmartElevator-ESP32` — Persistent Session & MTU-Safe Protocol)
 

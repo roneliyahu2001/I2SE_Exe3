@@ -43,6 +43,10 @@ class Allocator(ABC):
         """Return currently detected traffic regime (mixed / up_peak / down_peak)."""
         return "mixed"
 
+    def get_telemetry(self) -> Optional[dict]:
+        """Optional live hardware/remote allocator telemetry (e.g. RTT, fallback counters)."""
+        return None
+
     def close(self) -> None:
         """Release any external resources (e.g., sockets, BLE sessions)."""
         return None

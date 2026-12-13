@@ -187,6 +187,7 @@
     <div class="badges">
       <span class="badge" id="clockBadge">t = 0.0 s</span>
       <span class="badge" id="allocBadge">Allocator: --</span>
+      <span class="badge" id="hilBadge" style="display:none;">ESP32: --</span>
       <span class="badge mode-mixed" id="modeBadge">Traffic: MIXED</span>
     </div>
   </header>
@@ -342,6 +343,17 @@
         `${b.name}  •  Floors [${b.min_floor} .. ${b.max_floor}]  •  ${b.elevators.length} Smart Elevators`;
       document.getElementById("clockBadge").textContent = `t = ${state.time.toFixed(1)} s`;
       document.getElementById("allocBadge").textContent = `Allocator: ${state.allocator_name}`;
+      const hilBadge = document.getElementById("hilBadge");
+      const tel = state.allocator_telemetry;
+      if (tel) {
+        hilBadge.style.display = "inline-block";
+        const rttTxt = tel.avg_rtt_ms > 0 ? ` | RTT ${tel.avg_rtt_ms.toFixed(1)}ms` : "";
+        hilBadge.textContent = `ESP32: ${tel.remote_calls_succeeded} OK | Fallback: ${tel.fallback_calls}${rttTxt}`;
+        hilBadge.style.color = tel.fallback_calls === 0 && tel.connected ? "#22c55e" : "#f59e0b";
+        hilBadge.style.borderColor = tel.fallback_calls === 0 && tel.connected ? "#22c55e66" : "#f59e0b66";
+      } else {
+        hilBadge.style.display = "none";
+      }
       const modeBadge = document.getElementById("modeBadge");
       modeBadge.textContent = `Traffic: ${state.traffic_mode.toUpperCase()}`;
       modeBadge.className = `badge mode-${state.traffic_mode}`;

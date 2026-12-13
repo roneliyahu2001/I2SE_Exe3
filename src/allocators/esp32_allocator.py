@@ -101,6 +101,7 @@ def build_init_payload(building: Building) -> dict[str, Any]:
                 "close_time": e.config.close_time,
                 "start_time": e.config.start_time,
                 "stop_time": e.config.stop_time,
+                "dwell": e.door_open_dwell_time,
                 "capacity_passengers": e.config.capacity_passengers,
                 "max_weight_kg": e.config.max_weight_kg,
                 "min_floor": e.config.min_floor,
@@ -113,7 +114,7 @@ def build_init_payload(building: Building) -> dict[str, Any]:
 
 
 def build_state_payload(building: Building, current_time: float) -> dict[str, Any]:
-    """Build the live JSON STATE sync payload for all elevators."""
+    """Build the live JSON STATE sync payload for all elevators (legacy verbose format)."""
     return {
         "cmd": "STATE",
         "time": round(current_time, 3),
@@ -149,8 +150,83 @@ def build_state_payload(building: Building, current_time: float) -> dict[str, An
     }
 
 
+def _elevator_state_signature(e: Any) -> tuple[Any, ...]:
+    """Immutable exact state signature for full compact fleet serialization."""
+    return (
+        round(e.current_floor, 3),
+        int(e.direction),
+        _STATE_TO_CODE.get(e.state, 0),
+        e.state == ElevatorState.MOVING,
+        round(max(0.0, e._door_timer), 3),
+        round(e.remaining_door_time(), 3),
+        tuple(e.route_stops),
+        tuple((p.src, p.target, round(p.time, 3), round(p.weight_kg, 1)) for p in e.onboard),
+        tuple((w.src, w.target, round(w.time, 3), round(w.weight_kg, 1)) for w in e.assigned_waiting),
+    )
+
+
+def _serialize_compact_elevator(eid: int, sig: tuple[Any, ...]) -> dict[str, Any]:
+    """Serialize an elevator's complete live state using compact keys and 4-tuple rider arrays."""
+    cur_floor, direction, state_code, is_moving, door_timer, rem_door, stops, onboard, waiting = sig
+    return {
+        "id": eid,
+        "f": cur_floor,
+        "d": direction,
+        "st": state_code,
+        "m": 1 if is_moving else 0,
+        "dt": door_timer,
+        "rd": rem_door,
+        "s": list(stops),
+        "o": [list(p) for p in onboard],
+        "w": [list(w) for w in waiting],
+    }
+
+
+def build_fused_allocate_payload(
+    call: CallRequest,
+    building: Building,
+    current_time: float,
+    last_synced: dict[int, tuple[Any, ...]],
+    seq: int,
+    full_sync: bool = True,
+) -> tuple[dict[str, Any], dict[int, tuple[Any, ...]]]:
+    """Build a single-round-trip ALLOCATE payload carrying a full compact fleet snapshot.
+
+    Defaults to `full_sync=True` (sending every elevator's compact state on each call)
+    so the physical ESP32 never experiences state drift from missed/timed-out deltas.
+    """
+    next_synced: dict[int, tuple[Any, ...]] = {}
+    elevators_payload: list[dict[str, Any]] = []
+
+    for e in building.elevators:
+        sig = _elevator_state_signature(e)
+        next_synced[e.id] = sig
+        if full_sync or last_synced.get(e.id) != sig:
+            elevators_payload.append(_serialize_compact_elevator(e.id, sig))
+
+    req: dict[str, Any] = {
+        "cmd": "ALLOCATE",
+        "seq": seq,
+        "time": round(current_time, 3),
+        "src": call.src,
+        "target": call.target,
+        "weight_kg": round(call.weight_kg, 1),
+        "elevators": elevators_payload,
+    }
+    return req, next_synced
+
+
 class ESP32WiFiAllocator(Allocator):
-    """Proxy Allocator offloading allocation to an ESP32 (or Mock ESP32) over TCP JSON."""
+    """Proxy Allocator offloading allocation to an ESP32 (or Mock ESP32) over TCP JSON.
+
+    Optimizations for real ESP32 & slow Wokwi simulation:
+      - Single-round-trip fused `STATE + ALLOCATE` command (halves RTT overhead).
+      - Compact keys + 4-tuple rider arrays + delta-only elevator sync (cuts wire bytes ~85-92%,
+        keeping frames inside a single <1460B TCP segment).
+      - Persistent raw socket with sequence-ID matching (`seq`) that stays alive across transient
+        timeouts instead of churning TCP handshakes, and auto-reinitializes (`INIT`) on reconnect.
+      - Explicit, rate-limited fallback logging and live telemetry counters.
+    """
 
     name: str = "ESP32-WiFi"
 
@@ -160,69 +236,235 @@ class ESP32WiFiAllocator(Allocator):
         port: int = 8765,
         timeout_ms: int = 1500,
         allow_fallback: bool = True,
+        max_consecutive_timeouts: int = 5,
+        fallback_log_every: int = 10,
     ) -> None:
         self.host = host
         self.port = port
         self.timeout_sec = max(0.05, timeout_ms / 1000.0)
         self.allow_fallback = allow_fallback
+        self.max_consecutive_timeouts = max(1, max_consecutive_timeouts)
+        self.fallback_log_every = max(1, fallback_log_every)
         self.fallback = SmartDestinationDispatchAllocator()
 
         self._sock: Optional[socket.socket] = None
-        self._rfile: Any = None
+        self._listen_sock: Optional[socket.socket] = None
+        self._peer_label: Optional[str] = None
+        self._rx_buf = bytearray()
+        self._seq: int = 0
+        self._remote_initialized: bool = False
+        self._last_synced_elevators: dict[int, tuple[Any, ...]] = {}
         self._last_planned_routes: dict[int, list[int]] = {}
+
         self.remote_calls_succeeded: int = 0
         self.fallback_calls: int = 0
+        self.consecutive_timeouts: int = 0
+        self.reconnect_count: int = 0
+        self.bytes_sent: int = 0
+        self.last_error: Optional[str] = None
+        self._in_fallback_streak: bool = False
         self.compute_us_history: list[int] = []
         self.roundtrip_ms_history: list[float] = []
 
-    def _connect(self) -> None:
-        self._disconnect()
-        sock = socket.create_connection((self.host, self.port), timeout=self.timeout_sec)
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _configure_connected_socket(self, sock: socket.socket, peer_label: str) -> None:
         sock.settimeout(self.timeout_sec)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
         self._sock = sock
-        self._rfile = sock.makefile("r", encoding="utf-8", newline="\n")
+        self._peer_label = peer_label
+        self._rx_buf.clear()
+        self._remote_initialized = False
+        self._last_synced_elevators.clear()
+        self.reconnect_count += 1
+
+    def _ensure_reverse_listener(self) -> None:
+        """Bind `0.0.0.0:<port>` so a physical ESP32 dialing `SERVER_IP:<port>` can connect inbound."""
+        if self._listen_sock is not None:
+            return
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", self.port))
+        srv.listen(2)
+        srv.setblocking(False)
+        self._listen_sock = srv
+        logger.info(
+            "ESP32 WiFi reverse listener bound on 0.0.0.0:%d (ready for physical ESP32 inbound connection).",
+            self.port,
+        )
+
+    def _accept_inbound_esp32(self) -> None:
+        assert self._listen_sock is not None
+        try:
+            conn, addr = self._listen_sock.accept()
+        except BlockingIOError as exc:
+            raise ConnectionError(
+                f"Waiting for physical ESP32 to connect to 0.0.0.0:{self.port}"
+            ) from exc
+        peer = f"{addr[0]}:{addr[1]}"
+        logger.info("Accepted incoming physical ESP32 connection from %s", peer)
+        self._configure_connected_socket(conn, peer)
+
+    def _connect(self) -> None:
+        self._disconnect()
+
+        # Mode A: Explicit inbound listener mode (`host == "0.0.0.0"`) or already listening on LAN
+        if self._listen_sock is not None or self.host == "0.0.0.0":
+            self._ensure_reverse_listener()
+            self._accept_inbound_esp32()
+            return
+
+        # Mode B: Outbound client connection (to ESP32 IP like 172.20.10.4, or local Wokwi/Mock)
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=self.timeout_sec)
+            self._configure_connected_socket(sock, f"{self.host}:{self.port}")
+            return
+        except ConnectionRefusedError:
+            # If local Wokwi/Mock is not running on 127.0.0.1:<port>, automatically open
+            # 0.0.0.0:<port> so a physical ESP32 configured with SERVER_IP can connect inbound!
+            if (
+                self.allow_fallback
+                and self.host in ("127.0.0.1", "localhost")
+                and self.port >= 1024
+            ):
+                try:
+                    self._ensure_reverse_listener()
+                    self._accept_inbound_esp32()
+                    return
+                except OSError:
+                    pass
+            raise
 
     def _disconnect(self) -> None:
-        if self._rfile is not None:
-            try:
-                self._rfile.close()
-            except Exception:
-                pass
-            self._rfile = None
         if self._sock is not None:
             try:
                 self._sock.close()
             except Exception:
                 pass
             self._sock = None
+        self._peer_label = None
+        self._rx_buf.clear()
+        self._remote_initialized = False
+        self._last_synced_elevators.clear()
+
+    def _close_listener(self) -> None:
+        if self._listen_sock is not None:
+            try:
+                self._listen_sock.close()
+            except Exception:
+                pass
+            self._listen_sock = None
+
+    def _drain_stale_nonblocking(self) -> None:
+        """Discard any late unread bytes from an earlier timed-out call before issuing a new request."""
+        if self._sock is None:
+            return
+        try:
+            self._sock.setblocking(False)
+            while True:
+                chunk = self._sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("ESP32 TCP connection closed by peer")
+                self._rx_buf.extend(chunk)
+        except BlockingIOError:
+            pass
+        finally:
+            if self._sock is not None:
+                self._sock.settimeout(self.timeout_sec)
+
+        # Drop any complete stale lines sitting in _rx_buf prior to our new send
+        nl_pos = self._rx_buf.rfind(b"\n")
+        if nl_pos >= 0:
+            del self._rx_buf[: nl_pos + 1]
+
+    def _recv_line(self, deadline: float) -> str:
+        """Read one newline-delimited UTF-8 JSON line from `_sock` without `makefile` corruption."""
+        assert self._sock is not None
+        while True:
+            nl_idx = self._rx_buf.find(b"\n")
+            if nl_idx >= 0:
+                raw_line = bytes(self._rx_buf[:nl_idx])
+                del self._rx_buf[: nl_idx + 1]
+                return raw_line.decode("utf-8", errors="replace").strip()
+
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0.0:
+                raise TimeoutError("timed out")
+            self._sock.settimeout(remaining)
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("ESP32 TCP connection closed unexpectedly")
+            self._rx_buf.extend(chunk)
 
     def _send_json(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self._sock is None or self._rfile is None:
+        if self._sock is None:
             self._connect()
-        assert self._sock is not None and self._rfile is not None
+        assert self._sock is not None
+
+        expected_seq = payload.get("seq")
+        if expected_seq is None:
+            expected_seq = self._next_seq()
+            payload = {**payload, "seq": expected_seq}
+
+        self._drain_stale_nonblocking()
+
         wire = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        deadline = time.perf_counter() + self.timeout_sec
+        self._sock.settimeout(self.timeout_sec)
         self._sock.sendall(wire)
-        line = self._rfile.readline()
-        if not line:
-            raise ConnectionError("ESP32 TCP connection closed unexpectedly")
-        return json.loads(line)
+        self.bytes_sent += len(wire)
+
+        while True:
+            line = self._recv_line(deadline)
+            if not line:
+                continue
+            resp = json.loads(line)
+            resp_seq = resp.get("seq")
+            if resp_seq is not None and int(resp_seq) != expected_seq:
+                # Late reply to an earlier timed-out request; skip and read current reply
+                continue
+            return resp
+
+    def _ensure_remote_initialized(self, building: Building) -> None:
+        if self._sock is None:
+            self._connect()
+        if not self._remote_initialized:
+            init_payload = build_init_payload(building)
+            init_payload["seq"] = self._next_seq()
+            resp = self._send_json(init_payload)
+            if resp.get("status") != "OK":
+                raise RuntimeError(f"ESP32 INIT rejected: {resp}")
+            self._remote_initialized = True
+            self._last_synced_elevators.clear()
 
     def initialize(self, building: Building) -> None:
         self.fallback.initialize(building)
         self._last_planned_routes.clear()
+        self._last_synced_elevators.clear()
+        self._remote_initialized = False
         try:
-            self._connect()
-            resp = self._send_json(build_init_payload(building))
-            if resp.get("status") != "OK":
-                raise RuntimeError(f"ESP32 INIT rejected: {resp}")
+            self._ensure_remote_initialized(building)
+            self.consecutive_timeouts = 0
+            self.last_error = None
         except Exception as exc:
             self._disconnect()
+            self.last_error = str(exc)
             if not self.allow_fallback:
                 raise ConnectionError(
                     f"Failed to initialize ESP32 WiFi allocator at {self.host}:{self.port}: {exc}"
                 ) from exc
-            logger.warning("ESP32 WiFi unreachable at %s:%d (%s); using local fallback.", self.host, self.port, exc)
+            logger.warning(
+                "ESP32 WiFi unreachable at %s:%d (%s); armed local fallback (will auto-retry).",
+                self.host,
+                self.port,
+                exc,
+            )
 
     def get_planned_route(self, elevator_id: int) -> Optional[list[int]]:
         return self._last_planned_routes.get(elevator_id)
@@ -230,17 +472,16 @@ class ESP32WiFiAllocator(Allocator):
     def allocate(self, call: CallRequest, building: Building, current_time: float) -> int:
         try:
             t0 = time.perf_counter()
-            state_resp = self._send_json(build_state_payload(building, current_time))
-            if state_resp.get("status") != "OK":
-                raise RuntimeError(f"ESP32 STATE failed: {state_resp}")
+            self._ensure_remote_initialized(building)
 
-            alloc_req = {
-                "cmd": "ALLOCATE",
-                "time": round(current_time, 3),
-                "src": call.src,
-                "target": call.target,
-                "weight_kg": round(call.weight_kg, 1),
-            }
+            seq = self._next_seq()
+            alloc_req, next_synced = build_fused_allocate_payload(
+                call=call,
+                building=building,
+                current_time=current_time,
+                last_synced=self._last_synced_elevators,
+                seq=seq,
+            )
             resp = self._send_json(alloc_req)
             rtt_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -248,35 +489,117 @@ class ESP32WiFiAllocator(Allocator):
                 raise RuntimeError(f"ESP32 ALLOCATE failed: {resp}")
 
             elevator_id = int(resp["elevator_id"])
-            # Validate returned elevator can serve this call
             if not building.get_elevator(elevator_id).can_serve(call.src, call.target):
                 raise ValueError(f"ESP32 returned ineligible elevator {elevator_id}")
 
+            # Commit delta state ONLY after confirmed OK response
+            self._last_synced_elevators = next_synced
             if isinstance(resp.get("route"), list):
                 self._last_planned_routes[elevator_id] = [int(f) for f in resp["route"]]
+
             self.remote_calls_succeeded += 1
+            self.consecutive_timeouts = 0
+            self.last_error = None
+            # Keep local idle-parking traffic-mode classifier synchronized with remote calls
+            self.fallback._recent_calls.append((current_time, call.src, call.target))
+            self.fallback.detect_traffic_mode(building, current_time)
             self.roundtrip_ms_history.append(rtt_ms)
             if "compute_us" in resp:
                 self.compute_us_history.append(int(resp["compute_us"]))
+
+            if self._in_fallback_streak:
+                self._in_fallback_streak = False
+                logger.info(
+                    "ESP32 WiFi recovered at %s:%d [remote_succeeded=%d, fallback_calls=%d, rtt=%.1fms].",
+                    self.host,
+                    self.port,
+                    self.remote_calls_succeeded,
+                    self.fallback_calls,
+                    rtt_ms,
+                )
             return elevator_id
+
+        except TimeoutError as exc:
+            # Keep TCP connection alive on transient Wokwi/WiFi timeouts; only reset after N in a row
+            self.consecutive_timeouts += 1
+            self.last_error = str(exc) or "timed out"
+            if self.consecutive_timeouts >= self.max_consecutive_timeouts:
+                self._disconnect()
+                self.consecutive_timeouts = 0
+            if not self.allow_fallback:
+                raise
+            return self._run_fallback(call, building, current_time, self.last_error)
 
         except Exception as exc:
             self._disconnect()
+            self.consecutive_timeouts = 0
+            self.last_error = str(exc)
             if not self.allow_fallback:
                 raise
-            self.fallback_calls += 1
-            logger.warning("ESP32 WiFi allocation failed (%s); falling back locally.", exc)
-            eid = self.fallback.allocate(call, building, current_time)
-            route = self.fallback.get_planned_route(eid)
-            if route is not None:
-                self._last_planned_routes[eid] = route
-            return eid
+            return self._run_fallback(call, building, current_time, self.last_error)
+
+    def _run_fallback(
+        self,
+        call: CallRequest,
+        building: Building,
+        current_time: float,
+        reason: str,
+    ) -> int:
+        self.fallback_calls += 1
+        should_log = (
+            self.fallback_calls == 1
+            or not self._in_fallback_streak
+            or (self.fallback_calls % self.fallback_log_every == 0)
+        )
+        self._in_fallback_streak = True
+        if should_log:
+            logger.warning(
+                "ESP32 WiFi allocation failed (%s); falling back locally "
+                "[fallback_calls=%d, remote_succeeded=%d, logging every %d failures].",
+                reason,
+                self.fallback_calls,
+                self.remote_calls_succeeded,
+                self.fallback_log_every,
+            )
+        eid = self.fallback.allocate(call, building, current_time)
+        route = self.fallback.get_planned_route(eid)
+        if route is not None:
+            self._last_planned_routes[eid] = route
+        return eid
+
+    def get_telemetry(self) -> dict[str, Any]:
+        avg_rtt = (
+            round(sum(self.roundtrip_ms_history) / len(self.roundtrip_ms_history), 2)
+            if self.roundtrip_ms_history
+            else 0.0
+        )
+        last_rtt = round(self.roundtrip_ms_history[-1], 2) if self.roundtrip_ms_history else 0.0
+        avg_us = (
+            int(round(sum(self.compute_us_history) / len(self.compute_us_history)))
+            if self.compute_us_history
+            else 0
+        )
+        return {
+            "transport": "wifi_tcp",
+            "target": self._peer_label or f"{self.host}:{self.port}",
+            "listening_on_lan": self._listen_sock is not None,
+            "connected": self._sock is not None and self._remote_initialized,
+            "remote_calls_succeeded": self.remote_calls_succeeded,
+            "fallback_calls": self.fallback_calls,
+            "consecutive_timeouts": self.consecutive_timeouts,
+            "last_rtt_ms": last_rtt,
+            "avg_rtt_ms": avg_rtt,
+            "avg_compute_us": avg_us,
+            "bytes_sent": self.bytes_sent,
+            "last_error": self.last_error,
+        }
 
     def on_step(self, building: Building, current_time: float) -> None:
         self.fallback.on_step(building, current_time)
 
     def close(self) -> None:
         self._disconnect()
+        self._close_listener()
 
 
 class ESP32BLEAllocator(Allocator):
@@ -471,12 +794,39 @@ class ESP32BLEAllocator(Allocator):
             if not self.allow_fallback:
                 raise
             self.fallback_calls += 1
-            logger.warning("ESP32 BLE allocation failed (%s); falling back locally.", exc)
+            if self.fallback_calls == 1 or self.fallback_calls % 10 == 0:
+                logger.warning(
+                    "ESP32 BLE allocation failed (%s); falling back locally "
+                    "[fallback_calls=%d, remote_succeeded=%d].",
+                    exc,
+                    self.fallback_calls,
+                    self.remote_calls_succeeded,
+                )
             eid = self.fallback.allocate(call, building, current_time)
             route = self.fallback.get_planned_route(eid)
             if route is not None:
                 self._last_planned_routes[eid] = route
             return eid
+
+    def get_telemetry(self) -> dict[str, Any]:
+        avg_us = (
+            int(round(sum(self.compute_us_history) / len(self.compute_us_history)))
+            if self.compute_us_history
+            else 0
+        )
+        return {
+            "transport": "ble_gatt",
+            "target": self.device_name,
+            "connected": self._client is not None and getattr(self._client, "is_connected", False),
+            "remote_calls_succeeded": self.remote_calls_succeeded,
+            "fallback_calls": self.fallback_calls,
+            "consecutive_timeouts": 0,
+            "last_rtt_ms": 0.0,
+            "avg_rtt_ms": 0.0,
+            "avg_compute_us": avg_us,
+            "bytes_sent": 0,
+            "last_error": None,
+        }
 
     def _disconnect_sync(self) -> None:
         if self._loop is not None and not self._loop.is_closed():

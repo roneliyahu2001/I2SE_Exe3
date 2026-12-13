@@ -29,6 +29,7 @@ class SimulationController:
         config_path: Path,
         allocator_name: str = "smart",
         dt: float = 0.1,
+        esp32_host: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._dt = dt
@@ -37,6 +38,7 @@ class SimulationController:
         self._stop_event = threading.Event()
         self._config_path = Path(config_path)
         self._allocator_name = allocator_name
+        self._esp32_host = esp32_host
         self._last_injection: dict[str, Any] | None = None
 
         self._config: SimulationConfig
@@ -66,6 +68,8 @@ class SimulationController:
             self._allocator_name = allocator_name
             self._config = SimulationConfig.from_json(config_path)
             allocator = AllocatorFactory.create(allocator_name, config=self._config)
+            if self._esp32_host and hasattr(allocator, "host"):
+                allocator.host = self._esp32_host
             self._sim = Simulator(config=self._config, allocator=allocator, dt=self._dt)
             calls = RequestGenerator(self._config).generate()
             self._sim.load_requests(calls)
@@ -78,16 +82,32 @@ class SimulationController:
         while not self._stop_event.is_set():
             t0 = time.monotonic()
             with self._lock:
-                if self._running:
-                    sim_accum += tick_sec * self._speed
-                    steps = int(sim_accum / self._dt)
-                    sim_accum -= steps * self._dt
-                    # Cap steps per tick so UI stays responsive even at 50x
-                    for _ in range(min(steps, 40)):
+                is_running = self._running
+                speed = self._speed
+                dt = self._dt
+
+            if is_running:
+                # Cap accumulated debt so slow remote HIL (e.g., Wokwi @ 45% speed) never snowballs
+                sim_accum = min(sim_accum + tick_sec * speed, dt * 10.0)
+                steps = min(int(sim_accum / dt), 40)
+                for _ in range(steps):
+                    # Acquire lock per single step so HTTP /api/state & /api/control never starve
+                    with self._lock:
+                        if not self._running:
+                            sim_accum = 0.0
+                            break
                         if not self._sim.has_remaining_work:
                             self._running = False
+                            sim_accum = 0.0
                             break
                         self._sim.step()
+                        sim_accum = max(0.0, sim_accum - dt)
+                    # Yield tick early if remote socket I/O already consumed the frame budget
+                    if (time.monotonic() - t0) >= 0.045:
+                        break
+            else:
+                sim_accum = 0.0
+
             elapsed = time.monotonic() - t0
             sleep_for = max(0.005, tick_sec - elapsed)
             self._stop_event.wait(sleep_for)
@@ -201,11 +221,16 @@ class SimulationController:
 def create_gui_server(
     config_path: Path,
     allocator_name: str = "smart",
-    host: str = "127.0.0.1",
+    host: str = "0.0.0.0",
     port: int = 8080,
+    esp32_host: str | None = None,
 ) -> tuple[ThreadingHTTPServer, SimulationController]:
     """Instantiate the HTTP server and SimulationController without blocking."""
-    controller = SimulationController(config_path=config_path, allocator_name=allocator_name)
+    controller = SimulationController(
+        config_path=config_path,
+        allocator_name=allocator_name,
+        esp32_host=esp32_host,
+    )
 
     class DashboardHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -286,9 +311,10 @@ def create_gui_server(
 def launch_gui_server(
     config_path: Path,
     allocator_name: str = "smart",
-    host: str = "127.0.0.1",
+    host: str = "0.0.0.0",
     port: int = 8080,
     open_browser: bool = True,
+    esp32_host: str | None = None,
 ) -> None:
     """Start the interactive GUI web server and block until Ctrl+C."""
     server, controller = create_gui_server(
@@ -296,9 +322,11 @@ def launch_gui_server(
         allocator_name=allocator_name,
         host=host,
         port=port,
+        esp32_host=esp32_host,
     )
-    url = f"http://{host}:{port}"
-    print(f"[gui] Smart Elevator Live Dashboard running at {url}")
+    browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{browser_host}:{port}"
+    print(f"[gui] Smart Elevator Live Dashboard bound to {host}:{port} -> open {url}")
     print("[gui] Press Ctrl+C to stop.")
     if open_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

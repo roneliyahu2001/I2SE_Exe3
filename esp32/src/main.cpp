@@ -5,6 +5,7 @@
 
 #include <Arduino.h>
 #include <ArduinoJson.h>
+#include <cstring>
 #include <esp_timer.h>
 
 #include "allocator.h"
@@ -20,9 +21,16 @@
 
 #if COMM_MODE_WIFI
 #include <WiFi.h>
-// Optional Station WiFi credentials (leave empty to automatically launch SoftAP)
-static const char* WIFI_STA_SSID = "";
-static const char* WIFI_STA_PASS = "";
+// Station WiFi credentials: defaults to "Wokwi-GUEST" for instant Wokwi simulation;
+// on physical ESP32 hardware, if STA is unreachable it automatically falls back to SoftAP.
+#ifndef WIFI_STA_SSID_DEFAULT
+#define WIFI_STA_SSID_DEFAULT "Wokwi-GUEST"
+#endif
+#ifndef WIFI_STA_PASS_DEFAULT
+#define WIFI_STA_PASS_DEFAULT ""
+#endif
+static const char* WIFI_STA_SSID = WIFI_STA_SSID_DEFAULT;
+static const char* WIFI_STA_PASS = WIFI_STA_PASS_DEFAULT;
 WiFiServer tcpServer(smart_elevator::kDefaultTcpPort);
 WiFiClient tcpClient;
 #endif
@@ -37,32 +45,92 @@ using namespace smart_elevator;
 static SmartElevatorAllocator g_allocator;
 static constexpr int kStatusLedPin = 2;
 
-static String handleJsonCommand(const String& line) {
-    JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, line);
-    JsonDocument resp;
+// Pre-allocated static buffers & JSON documents to eliminate per-request heap churn
+static JsonDocument s_reqDoc;
+static JsonDocument s_respDoc;
+static char s_rxBuf[8192];
+static size_t s_rxLen = 0;
+static char s_txBuf[1024];
+static std::vector<int> s_stopsScratch;
+static std::vector<CallInfo> s_onboardScratch;
+static std::vector<CallInfo> s_waitingScratch;
 
+static void parseRiderArray(JsonArray arr, std::vector<CallInfo>& out) {
+    out.clear();
+    for (JsonVariant v : arr) {
+        if (v.is<JsonArray>()) {
+            JsonArray tupleArr = v.as<JsonArray>();
+            out.push_back({
+                tupleArr[0] | 0,
+                tupleArr[1] | 0,
+                tupleArr[2] | 0.0f,
+                tupleArr[3] | 75.0f
+            });
+        } else {
+            JsonObject obj = v.as<JsonObject>();
+            out.push_back({
+                obj["src"] | 0,
+                obj["target"] | 0,
+                obj["time"] | 0.0f,
+                obj["weight_kg"] | 75.0f
+            });
+        }
+    }
+}
+
+static void applyElevatorsStateJson(JsonArray elevArr) {
+    for (JsonObject eo : elevArr) {
+        int eid = eo["id"] | 0;
+        float cur_f = !eo["current_floor"].isNull() ? eo["current_floor"].as<float>() : (eo["f"] | 0.0f);
+        int dir = !eo["direction"].isNull() ? eo["direction"].as<int>() : (eo["d"] | 0);
+        bool moving = !eo["is_moving"].isNull() ? eo["is_moving"].as<bool>() : ((eo["m"] | 0) != 0);
+        float rem_door = !eo["remaining_door_time"].isNull() ? eo["remaining_door_time"].as<float>() : (eo["rd"] | 0.0f);
+
+        s_stopsScratch.clear();
+        JsonArray stopsArr = !eo["route_stops"].isNull() ? eo["route_stops"].as<JsonArray>() : eo["s"].as<JsonArray>();
+        for (int sf : stopsArr) {
+            s_stopsScratch.push_back(sf);
+        }
+
+        JsonArray onbArr = !eo["onboard"].isNull() ? eo["onboard"].as<JsonArray>() : eo["o"].as<JsonArray>();
+        parseRiderArray(onbArr, s_onboardScratch);
+
+        JsonArray waitArr = !eo["waiting"].isNull() ? eo["waiting"].as<JsonArray>() : eo["w"].as<JsonArray>();
+        parseRiderArray(waitArr, s_waitingScratch);
+
+        g_allocator.updateDynamicState(eid, cur_f, dir, moving, rem_door,
+                                       s_stopsScratch, s_onboardScratch, s_waitingScratch);
+    }
+}
+
+static size_t handleJsonCommandBuffer(const char* line, size_t len, char* outBuf, size_t outCap) {
+    s_reqDoc.clear();
+    s_respDoc.clear();
+
+    DeserializationError err = deserializeJson(s_reqDoc, line, len);
     if (err) {
-        resp["status"] = "ERROR";
-        resp["error"] = err.c_str();
-        String out;
-        serializeJson(resp, out);
-        return out;
+        s_respDoc["status"] = "ERROR";
+        s_respDoc["error"] = err.c_str();
+        return serializeJson(s_respDoc, outBuf, outCap);
     }
 
-    const char* cmd = doc["cmd"] | "";
+    if (!s_reqDoc["seq"].isNull()) {
+        s_respDoc["seq"] = s_reqDoc["seq"].as<uint32_t>();
+    }
+
+    const char* cmd = s_reqDoc["cmd"] | "";
 
     if (strcmp(cmd, kCmdPing) == 0) {
-        resp["status"] = "OK";
-        resp["device"] = "ESP32-SmartElevator";
-        resp["elevators"] = g_allocator.elevatorCount();
+        s_respDoc["status"] = "OK";
+        s_respDoc["device"] = "ESP32-SmartElevator";
+        s_respDoc["elevators"] = g_allocator.elevatorCount();
     } else if (strcmp(cmd, kCmdInit) == 0) {
-        int min_f = doc["min_floor"] | 0;
-        int max_f = doc["max_floor"] | 10;
-        int lobby = doc["lobby_floor"] | 0;
+        int min_f = s_reqDoc["min_floor"] | 0;
+        int max_f = s_reqDoc["max_floor"] | 10;
+        int lobby = s_reqDoc["lobby_floor"] | 0;
 
         std::vector<ElevatorSnapshot> elevs;
-        for (JsonObject eo : doc["elevators"].as<JsonArray>()) {
+        for (JsonObject eo : s_reqDoc["elevators"].as<JsonArray>()) {
             ElevatorSnapshot snap;
             snap.id = eo["id"] | 0;
             snap.speed = eo["speed"] | 2.0f;
@@ -79,55 +147,25 @@ static String handleJsonCommand(const String& line) {
         }
 
         g_allocator.configureBuilding(min_f, max_f, lobby, elevs);
-        resp["status"] = "OK";
-        resp["elevators"] = g_allocator.elevatorCount();
+        s_respDoc["status"] = "OK";
+        s_respDoc["elevators"] = g_allocator.elevatorCount();
     } else if (strcmp(cmd, kCmdState) == 0) {
-        for (JsonObject eo : doc["elevators"].as<JsonArray>()) {
-            int eid = eo["id"] | 0;
-            float cur_f = eo["current_floor"] | 0.0f;
-            int dir = eo["direction"] | 0;
-            bool moving = eo["is_moving"] | false;
-            float rem_door = eo["remaining_door_time"] | 0.0f;
-
-            std::vector<int> stops;
-            for (int sf : eo["route_stops"].as<JsonArray>()) {
-                stops.push_back(sf);
-            }
-
-            std::vector<CallInfo> onboard;
-            for (JsonObject p : eo["onboard"].as<JsonArray>()) {
-                onboard.push_back({
-                    p["src"] | 0,
-                    p["target"] | 0,
-                    p["time"] | 0.0f,
-                    p["weight_kg"] | 75.0f
-                });
-            }
-
-            std::vector<CallInfo> waiting;
-            for (JsonObject w : eo["waiting"].as<JsonArray>()) {
-                waiting.push_back({
-                    w["src"] | 0,
-                    w["target"] | 0,
-                    w["time"] | 0.0f,
-                    w["weight_kg"] | 75.0f
-                });
-            }
-
-            g_allocator.updateDynamicState(eid, cur_f, dir, moving, rem_door,
-                                           stops, onboard, waiting);
-        }
-        resp["status"] = "OK";
+        applyElevatorsStateJson(s_reqDoc["elevators"].as<JsonArray>());
+        s_respDoc["status"] = "OK";
     } else if (strcmp(cmd, kCmdAllocate) == 0) {
-        float call_t = doc["time"] | -1.0f;
-        int src = doc["src"] | 0;
-        int target = doc["target"] | 0;
-        float weight = doc["weight_kg"] | 75.0f;
+        if (!s_reqDoc["elevators"].isNull()) {
+            applyElevatorsStateJson(s_reqDoc["elevators"].as<JsonArray>());
+        }
+
+        float call_t = s_reqDoc["time"] | -1.0f;
+        int src = s_reqDoc["src"] | 0;
+        int target = s_reqDoc["target"] | 0;
+        float weight = s_reqDoc["weight_kg"] | 75.0f;
 
         if (src == target || call_t < 0.0f || weight <= 0.0f) {
-            resp["status"] = "ERROR";
-            resp["error"] = "Invalid ALLOCATE parameters (require src != target, time >= 0, weight > 0)";
-            resp["elevator_id"] = -1;
+            s_respDoc["status"] = "ERROR";
+            s_respDoc["error"] = "Invalid ALLOCATE parameters (require src != target, time >= 0, weight > 0)";
+            s_respDoc["elevator_id"] = -1;
         } else {
             digitalWrite(kStatusLedPin, HIGH);
             int64_t t_start = esp_timer_get_time();
@@ -135,26 +173,24 @@ static String handleJsonCommand(const String& line) {
             int64_t compute_us = esp_timer_get_time() - t_start;
             digitalWrite(kStatusLedPin, LOW);
 
-            resp["status"] = (dec.elevator_id >= 0) ? "OK" : "ERROR";
+            s_respDoc["status"] = (dec.elevator_id >= 0) ? "OK" : "ERROR";
             if (dec.elevator_id < 0) {
-                resp["error"] = "No eligible elevator can serve request";
+                s_respDoc["error"] = "No eligible elevator can serve request";
             }
-            resp["elevator_id"] = dec.elevator_id;
-            resp["estimated_wait"] = dec.estimated_wait;
-            resp["compute_us"] = compute_us;
-            JsonArray routeArr = resp["route"].to<JsonArray>();
+            s_respDoc["elevator_id"] = dec.elevator_id;
+            s_respDoc["estimated_wait"] = dec.estimated_wait;
+            s_respDoc["compute_us"] = compute_us;
+            JsonArray routeArr = s_respDoc["route"].to<JsonArray>();
             for (int rf : dec.planned_route) {
                 routeArr.add(rf);
             }
         }
     } else {
-        resp["status"] = "ERROR";
-        resp["error"] = "Unknown command";
+        s_respDoc["status"] = "ERROR";
+        s_respDoc["error"] = "Unknown command";
     }
 
-    String out;
-    serializeJson(resp, out);
-    return out;
+    return serializeJson(s_respDoc, outBuf, outCap);
 }
 
 #if COMM_MODE_BLE
@@ -264,10 +300,17 @@ class ElevatorBleCallbacks : public NimBLECharacteristicCallbacks {
         String payload(val.c_str());
         payload.trim();
 
-        String reply = payload.startsWith("{")
-            ? handleJsonCommand(payload)
-            : handleCompactBleFrame(payload);
+        if (payload.startsWith("{")) {
+            size_t n = handleJsonCommandBuffer(payload.c_str(), payload.length(), s_txBuf, sizeof(s_txBuf) - 1);
+            s_txBuf[n] = '\0';
+            if (g_notifyChar != nullptr) {
+                g_notifyChar->setValue(reinterpret_cast<uint8_t*>(s_txBuf), n);
+                g_notifyChar->notify();
+            }
+            return;
+        }
 
+        String reply = handleCompactBleFrame(payload);
         if (g_notifyChar != nullptr) {
             g_notifyChar->setValue(reply.c_str());
             g_notifyChar->notify();
@@ -280,6 +323,11 @@ void setup() {
     Serial.begin(115200);
     pinMode(kStatusLedPin, OUTPUT);
     digitalWrite(kStatusLedPin, LOW);
+
+    s_stopsScratch.reserve(kMaxStops);
+    s_onboardScratch.reserve(kMaxCalls);
+    s_waitingScratch.reserve(kMaxCalls);
+
     Serial.println("\n[ESP32] Smart Elevator DD-MCT Controller Booting...");
 
 #if COMM_MODE_WIFI
@@ -288,19 +336,21 @@ void setup() {
         WiFi.begin(WIFI_STA_SSID, WIFI_STA_PASS);
         Serial.printf("[WiFi] Connecting to %s", WIFI_STA_SSID);
         int tries = 0;
-        while (WiFi.status() != WL_CONNECTED && tries < 30) {
-            delay(300);
+        while (WiFi.status() != WL_CONNECTED && tries < 20) {
+            delay(250);
             Serial.print(".");
             tries++;
         }
         Serial.println();
     }
     if (WiFi.status() == WL_CONNECTED) {
+        WiFi.setSleep(false);
         Serial.printf("[WiFi] Connected! IP: %s:%u\n",
                       WiFi.localIP().toString().c_str(), kDefaultTcpPort);
     } else {
         WiFi.mode(WIFI_AP);
         WiFi.softAP(kDefaultSoftApSsid, kDefaultSoftApPass);
+        WiFi.setSleep(false);
         Serial.printf("[WiFi] SoftAP started (%s) IP: %s:%u\n",
                       kDefaultSoftApSsid, WiFi.softAPIP().toString().c_str(), kDefaultTcpPort);
     }
@@ -335,22 +385,68 @@ void setup() {
 
 void loop() {
 #if COMM_MODE_WIFI
-    if (!tcpClient || !tcpClient.connected()) {
-        tcpClient = tcpServer.available();
-        if (tcpClient) {
-            tcpClient.setNoDelay(true);
-            Serial.println("[WiFi] PC Simulator connected.");
+    if (tcpServer.hasClient()) {
+        if (!tcpClient || !tcpClient.connected()) {
+            if (tcpClient) {
+                tcpClient.stop();
+            }
+            tcpClient = tcpServer.available();
+            if (tcpClient) {
+                tcpClient.setNoDelay(true);
+                s_rxLen = 0;
+            }
+        } else {
+            // Replace stale half-open client with newly connecting client
+            WiFiClient incoming = tcpServer.available();
+            if (incoming) {
+                tcpClient.stop();
+                tcpClient = incoming;
+                tcpClient.setNoDelay(true);
+                s_rxLen = 0;
+            }
         }
     }
 
-    if (tcpClient && tcpClient.connected() && tcpClient.available()) {
-        String line = tcpClient.readStringUntil('\n');
-        line.trim();
-        if (line.length() > 0) {
-            String response = handleJsonCommand(line);
-            tcpClient.println(response);
+    while (tcpClient && tcpClient.connected()) {
+        int avail = tcpClient.available();
+        if (avail <= 0) {
+            break;
+        }
+        if (s_rxLen >= sizeof(s_rxBuf) - 1) {
+            // Guard against malformed oversized frame without newline
+            s_rxLen = 0;
+        }
+        size_t space = sizeof(s_rxBuf) - 1 - s_rxLen;
+        size_t toRead = static_cast<size_t>(avail) < space ? static_cast<size_t>(avail) : space;
+        int got = tcpClient.read(reinterpret_cast<uint8_t*>(s_rxBuf + s_rxLen), toRead);
+        if (got <= 0) {
+            break;
+        }
+        s_rxLen += static_cast<size_t>(got);
+
+        // Drain and answer all complete newline-delimited frames in s_rxBuf
+        while (s_rxLen > 0) {
+            char* nl = static_cast<char*>(memchr(s_rxBuf, '\n', s_rxLen));
+            if (nl == nullptr) {
+                break;
+            }
+            size_t frameLen = static_cast<size_t>(nl - s_rxBuf);
+            size_t lineLen = frameLen;
+            while (lineLen > 0 && (s_rxBuf[lineLen - 1] == '\r' || s_rxBuf[lineLen - 1] == ' ')) {
+                --lineLen;
+            }
+            if (lineLen > 0) {
+                size_t outLen = handleJsonCommandBuffer(s_rxBuf, lineLen, s_txBuf, sizeof(s_txBuf) - 2);
+                s_txBuf[outLen++] = '\n';
+                tcpClient.write(reinterpret_cast<const uint8_t*>(s_txBuf), outLen);
+            }
+            size_t consumed = frameLen + 1;
+            s_rxLen -= consumed;
+            if (s_rxLen > 0) {
+                memmove(s_rxBuf, s_rxBuf + consumed, s_rxLen);
+            }
         }
     }
 #endif
-    delay(1);
+    yield();
 }

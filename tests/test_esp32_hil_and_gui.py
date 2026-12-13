@@ -52,6 +52,9 @@ def test_esp32_wifi_hil_end_to_end_with_mock_server() -> None:
         assert esp_alloc.remote_calls_succeeded == len(calls)
         assert esp_alloc.fallback_calls == 0
         assert mock_server.esp32_state.allocations_handled == len(calls)
+        # Fused 1-RTT protocol: 1 INIT + len(calls) ALLOCATE commands (instead of 1 + 2*N)
+        assert mock_server.esp32_state.commands_handled == len(calls) + 1
+        assert esp_alloc.reconnect_count == 1
         assert len(esp_alloc.compute_us_history) == len(calls)
 
         # HIL decisions over TCP JSON should produce identical high-quality metrics
@@ -269,6 +272,120 @@ def test_esp32_mock_server_rejects_invalid_allocate_inputs() -> None:
     resp_neg = state.handle_command({"cmd": "ALLOCATE", "time": -3.0, "src": 0, "target": 5})
     assert resp_neg["status"] == "ERROR"
     assert resp_neg["elevator_id"] == -1
+
+
+def test_esp32_wifi_keeps_connection_alive_on_transient_timeout_and_skips_stale_seq() -> None:
+    """Single timeout falls back locally WITHOUT dropping TCP, and skips late stale reply by seq."""
+    import socketserver
+    import time as _time
+
+    cfg = SimulationConfig.from_json(CONFIG_DIR / "default_building.json")
+    calls = RequestGenerator(cfg).generate()[:5]
+    state = MockESP32State()
+    slow_call_triggered = {"done": False}
+
+    class _SlowOnceHandler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            while True:
+                raw = self.rfile.readline()
+                if not raw:
+                    break
+                req = json.loads(raw.decode("utf-8"))
+                # Delay ONLY the 2nd ALLOCATE beyond client timeout (150ms > 80ms)
+                if req.get("cmd") == "ALLOCATE" and not slow_call_triggered["done"] and state.allocations_handled == 1:
+                    slow_call_triggered["done"] = True
+                    _time.sleep(0.16)
+                resp = state.handle_command(req)
+                self.wfile.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+                self.wfile.flush()
+
+    class _ThreadedSrv(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+
+    srv = _ThreadedSrv(("127.0.0.1", 0), _SlowOnceHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    try:
+        esp = ESP32WiFiAllocator(
+            host="127.0.0.1",
+            port=srv.server_address[1],
+            timeout_ms=80,
+            allow_fallback=True,
+            max_consecutive_timeouts=4,
+            fallback_log_every=5,
+        )
+        sim = Simulator(cfg, esp, dt=0.1, sensor_seed=77)
+        sim.load_requests(calls)
+        res = sim.run()
+
+        assert res.metrics.completed_requests == len(calls)
+        assert esp.fallback_calls == 1
+        assert esp.remote_calls_succeeded == len(calls) - 1
+        # Crucial: TCP connection stayed alive across the transient timeout (no reconnect churn!)
+        assert esp.reconnect_count == 1
+        tel = esp.get_telemetry()
+        assert tel["fallback_calls"] == 1
+        assert tel["remote_calls_succeeded"] == len(calls) - 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_esp32_wifi_reverse_listener_accepts_inbound_physical_esp32() -> None:
+    """When host='0.0.0.0', simulator binds 0.0.0.0:<port> and accepts an outbound physical ESP32 client."""
+    import socket as _socket
+
+    cfg = SimulationConfig.from_json(CONFIG_DIR / "default_building.json")
+    calls = RequestGenerator(cfg).generate()[:12]
+
+    # Pick an ephemeral free port >= 1024
+    probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    free_port = probe.getsockname()[1]
+    probe.close()
+
+    esp_alloc = ESP32WiFiAllocator(
+        host="0.0.0.0",
+        port=free_port,
+        timeout_ms=1500,
+        allow_fallback=True,
+    )
+    sim = Simulator(cfg, esp_alloc, dt=0.1, sensor_seed=99)
+    sim.load_requests(calls)
+    # Initialize binds 0.0.0.0:<free_port> non-blockingly while waiting for physical ESP32
+    sim._ensure_initialized()
+    assert esp_alloc.get_telemetry()["listening_on_lan"] is True
+
+    # Simulate physical ESP32 dialing outbound to SERVER_IP:free_port
+    esp_state = MockESP32State()
+    stop_flag = threading.Event()
+
+    def _simulated_physical_esp32() -> None:
+        with _socket.create_connection(("127.0.0.1", free_port), timeout=2.0) as sock:
+            rfile = sock.makefile("r", encoding="utf-8", newline="\n")
+            while not stop_flag.is_set():
+                line = rfile.readline()
+                if not line:
+                    break
+                req = json.loads(line)
+                resp = esp_state.handle_command(req)
+                sock.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+
+    worker = threading.Thread(target=_simulated_physical_esp32, daemon=True)
+    worker.start()
+    # Give loopback TCP handshake a brief moment before running calls
+    import time as _time
+    _time.sleep(0.05)
+
+    try:
+        res = sim.run()
+        assert res.metrics.completed_requests == len(calls)
+        assert esp_alloc.remote_calls_succeeded == len(calls)
+        assert esp_alloc.fallback_calls == 0
+    finally:
+        stop_flag.set()
+        esp_alloc.close()
 
 
 def test_gui_server_http_endpoints_and_live_injection() -> None:

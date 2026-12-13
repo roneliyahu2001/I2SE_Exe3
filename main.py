@@ -44,6 +44,8 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         allocator_name = "smart" if mode == "local" else f"esp32_{mode}"
 
     allocator = AllocatorFactory.create(allocator_name, config=config)
+    if args.esp32_host and hasattr(allocator, "host"):
+        allocator.host = args.esp32_host
     sim = Simulator(config=config, allocator=allocator, dt=args.dt)
     sim.load_requests(calls)
     result = sim.run()
@@ -60,6 +62,13 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     print(f"  Total Stops        : {m.total_stops}  (Floors traveled: {m.total_floors_traveled:.1f})")
     print(f"  Door Obstructions  : {m.door_obstructions}")
     print(f"  Allocator Compute  : {m.wall_compute_ms:.2f} ms total")
+    tel = allocator.get_telemetry()
+    if tel is not None:
+        print(
+            f"  ESP32 Telemetry    : remote_succeeded={tel['remote_calls_succeeded']}, "
+            f"fallback_calls={tel['fallback_calls']}, avg_rtt={tel['avg_rtt_ms']:.2f} ms, "
+            f"avg_compute={tel['avg_compute_us']} us"
+        )
     print("  Exported Files:")
     for label, path in exported.items():
         print(f"    - {label}: {path}")
@@ -78,6 +87,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
         host=args.host,
         port=args.port,
         open_browser=not args.no_browser,
+        esp32_host=args.esp32_host,
     )
     return 0
 
@@ -128,18 +138,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip writing combined_simulation_output.csv (write separate CSVs only)",
     )
     p_sim.add_argument("--json-out", default=None, help="Optional JSON KPI summary output path")
+    p_sim.add_argument(
+        "--esp32-host",
+        default=None,
+        help="Optional physical ESP32 IP override (e.g. 172.20.10.4 on hotspot)",
+    )
     p_sim.set_defaults(func=cmd_simulate)
 
     p_gui = sub.add_parser("gui", help="Launch interactive real-time simulation web GUI")
     p_gui.add_argument("-c", "--config", default="config/default_building.json", help="Initial scenario JSON")
     p_gui.add_argument("-a", "--allocator", default="smart", help="Initial allocator")
-    p_gui.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_gui.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0 for LAN/hotspot)")
     p_gui.add_argument("--port", type=int, default=8080, help="HTTP port")
     p_gui.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    p_gui.add_argument(
+        "--esp32-host",
+        default=None,
+        help="Optional physical ESP32 IP override (e.g. 172.20.10.4 on hotspot)",
+    )
     p_gui.set_defaults(func=cmd_gui)
 
     p_esp = sub.add_parser("mock-esp32", help="Run local Mock ESP32 TCP server")
-    p_esp.add_argument("--host", default="127.0.0.1", help="Bind host")
+    p_esp.add_argument("--host", default="0.0.0.0", help="Bind host (default 0.0.0.0 for LAN/hotspot)")
     p_esp.add_argument("--port", type=int, default=8765, help="TCP port")
     p_esp.set_defaults(func=cmd_mock_esp32)
 

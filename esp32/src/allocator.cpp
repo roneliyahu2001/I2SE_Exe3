@@ -213,6 +213,13 @@ std::vector<std::vector<int>> SmartElevatorAllocator::generateCandidates(
     const auto& base = elev.route_stops;
     const int n = static_cast<int>(base.size());
     std::vector<std::vector<int>> candidates;
+    candidates.reserve(64);
+
+    auto pushUnique = [&candidates](std::vector<int>&& cand) {
+        if (std::find(candidates.begin(), candidates.end(), cand) == candidates.end()) {
+            candidates.push_back(std::move(cand));
+        }
+    };
 
     int min_insert = 0;
     if (elev.is_moving && n > 0) {
@@ -250,7 +257,7 @@ std::vector<std::vector<int>> SmartElevatorAllocator::generateCandidates(
                 cand = with_src;
                 cand.insert(cand.begin() + j, target);
             }
-            candidates.push_back(std::move(cand));
+            pushUnique(std::move(cand));
         }
     }
 
@@ -258,7 +265,7 @@ std::vector<std::vector<int>> SmartElevatorAllocator::generateCandidates(
     std::vector<int> tail = base;
     if (tail.empty() || tail.back() != src) tail.push_back(src);
     if (tail.back() != target) tail.push_back(target);
-    candidates.push_back(std::move(tail));
+    pushUnique(std::move(tail));
 
     return candidates;
 }

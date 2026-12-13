@@ -89,8 +89,11 @@ python main.py mock-esp32 --host 127.0.0.1 --port 8765
 
 # Terminal 2 — Run the PC Simulator delegating online allocations over TCP to the ESP32
 python main.py simulate -c config/default_building.json -a esp32_wifi
-```
 
+
+# Terminal 3 — Run on psychical ESP32 
+.venv\Scripts\python.exe main.py gui -c config/morning_up_peak.json -a esp32_wifi --esp32-host 172.20.10.2 --port 8080
+```
 For flashing and running on a physical **ESP32 DevKit** over **WiFi TCP** or **BLE GATT** (persistent session + `<120B` state sync), see [esp32/README.md](esp32/README.md).
 
 ### 6. Run Full Test Suite & Benchmarks

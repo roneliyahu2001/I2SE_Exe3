@@ -292,6 +292,7 @@ class Simulator:
             "time": round(self.current_time, 2),
             "scenario_name": self.config.scenario_name,
             "allocator_name": self.allocator.name,
+            "allocator_telemetry": self.allocator.get_telemetry(),
             "traffic_mode": self.allocator.get_detected_traffic_mode(),
             "pending_unrevealed": len(self._pending_queue) - self._pending_idx,
             "has_remaining_work": self.has_remaining_work,
